@@ -1,0 +1,6 @@
+# SIZE CHECK ONLY. Never flash the table generated from this file.
+# Name,   Type, SubType, Offset,   Size
+nvs,      data, nvs,     0x9000,   0x4000,
+otadata,  data, ota,     0xd000,   0x2000,
+phy_init, data, phy,     0xf000,   0x1000,
+snes9x,   app,  ota_10,  0xab0000, 0x200000,
