@@ -4,7 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 if [ ! -d upstream/.git ]; then
     rm -rf upstream
-    git clone --depth 1 https://github.com upstream
+    git clone --depth 1 https://github.com/ashkan89/esp32-emu-turbo.git upstream
 fi
 # upstream/.gitmodules points at pjcau/retro-go, which cannot be cloned anonymously.
 # The same pinned commit is served by ashkan89/retro-go.
