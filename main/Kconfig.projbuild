@@ -1,0 +1,9 @@
+menu "SNES wrapper board"
+    config SD_SCK_PIN
+        int "microSD SCK GPIO"
+        range 0 48
+        default 13
+        help
+            GPIO wired to the microSD SCK line. Must not be 1, 2, 5 or 6,
+            or any pin already used by another device.
+endmenu
