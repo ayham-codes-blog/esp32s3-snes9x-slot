@@ -1,1 +1,56 @@
+name: build
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      sd_sck:
+        description: microSD SCK GPIO
+        default: "13"
 
+permissions:
+  contents: read
+
+jobs:
+  app:
+    runs-on: ubuntu-latest
+    container: espressif/idf:v5.4
+    env:
+      SD_SCK: ${{ inputs.sd_sck || '13' }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check SD SCK pin
+        run: bash scripts/check_sck.sh "$SD_SCK"
+      - name: Build app image only
+        shell: bash
+        run: |
+          git config --global --add safe.directory '*'
+          . "$IDF_PATH/export.sh"
+          scripts/build.sh "$SD_SCK"
+      - name: Verify 0x200000 (2,097,152 byte) slot cap
+        shell: bash
+        run: |
+          SIZE=$(stat -c%s dist/snes9x_app.bin)
+          echo "dist/snes9x_app.bin = $SIZE bytes"
+          test "$SIZE" -le 2097152
+      - name: Pack upstream retro-go sources for Claude patches
+        if: always()
+        shell: bash
+        run: |
+          if [ -d upstream/retro-go ]; then
+            python3 -m zipfile -c dist/retro-go-src.zip upstream/retro-go
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: snes9x_app
+          path: |
+            dist/snes9x_app.bin
+            dist/FLASH.txt
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: retro-go-src
+          path: dist/retro-go-src.zip
+          if-no-files-found: warn
+          
