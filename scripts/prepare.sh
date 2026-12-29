@@ -11,7 +11,5 @@ rm -rf .work && mkdir -p .work
 cp -a upstream/retro-go .work/retro-go
 rm -rf .work/retro-go/.git
 git -C .work/retro-go init -q
-for p in patches/*.patch; do
-    git -C .work/retro-go apply --verbose "$PWD/$p"
-done
+git -C .work/retro-go apply --verbose "$PWD/patches/snes9x_wrapper_changes.patch"
 cp -a board/snes9x-wrapper .work/retro-go/components/retro-go/targets/
