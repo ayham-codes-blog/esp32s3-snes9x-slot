@@ -26,7 +26,7 @@ jobs:
         run: |
           git config --global --add safe.directory '*'
           . "$IDF_PATH/export.sh"
-          scripts/build.sh "$SD_SCK"
+          bash scripts/build.sh "$SD_SCK"
       - name: Verify 0x200000 (2,097,152 byte) slot cap
         shell: bash
         run: |
