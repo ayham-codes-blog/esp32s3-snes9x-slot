@@ -1,1 +1,1660 @@
-
+diff --git a/components/retro-go/config.h b/components/retro-go/config.h
+index 036a4f5..8c266aa 100644
+--- a/components/retro-go/config.h
++++ b/components/retro-go/config.h
+@@ -32,6 +32,8 @@
+ #include "targets/crokpocket/config.h"
+ #elif defined(RG_TARGET_REDROID_GO)
+ #include "targets/redroid-go/config.h"
++#elif defined(RG_TARGET_SNES9X_WRAPPER)
++#include "targets/snes9x-wrapper/config.h"
+ #elif defined(RG_TARGET_ESP32_EMU_TURBO)
+ #include "targets/esp32-emu-turbo/config.h"
+ #else
+diff --git a/components/retro-go/drivers/audio/i2s.c b/components/retro-go/drivers/audio/i2s.c
+index 5f273e0..cb90cd7 100644
+--- a/components/retro-go/drivers/audio/i2s.c
++++ b/components/retro-go/drivers/audio/i2s.c
+@@ -23,8 +23,8 @@
+ // We can safely assume that no application will submit more than 640 audio frames per call to
+ // driver_submit (32000/50). Using a single large buffer risks blocking the call needlessly because
+ // some apps submit more than once per cycle or there could be occasional jitter (early submission).
+-#define DMA_BUFFER_COUNT 4
+-#define DMA_BUFFER_LEN 180
++#define DMA_BUFFER_COUNT 6
++#define DMA_BUFFER_LEN 240 // 960-byte, word-aligned descriptors; 45 ms queue
+ 
+ static struct {
+     const char *last_error;
+@@ -68,6 +68,7 @@ static bool driver_init(int device, int sample_rate)
+             .bits_per_sample = 16,
+             .channel_format = I2S_CHANNEL_FMT_RIGHT_LEFT,
+             .communication_format = I2S_COMM_FORMAT_STAND_I2S,
++            .tx_desc_auto_clear = true, // silence, not a stale loop, on underrun
+             .intr_alloc_flags = 0, // ESP_INTR_FLAG_LEVEL1
+             .dma_buf_count = DMA_BUFFER_COUNT,
+             .dma_buf_len = DMA_BUFFER_LEN,
+diff --git a/components/retro-go/rg_display.c b/components/retro-go/rg_display.c
+index 9e21ac7..47901a8 100644
+--- a/components/retro-go/rg_display.c
++++ b/components/retro-go/rg_display.c
+@@ -94,6 +94,72 @@ static int draw_on_screen_display(int region_start, int region_end)
+     return 0;
+ }
+ 
++extern const rg_font_t font_basic8x8;
++#define HUD_Y 40 // screen row, below the game's top HUD
++#define HUD_LINES 5
++#define HUD_COLS 7
++#define HUD_ROWS (HUD_LINES * 9)
++static uint8_t hud_mask[2][HUD_ROWS][HUD_COLS];
++static volatile int hud_len, hud_buf;
++static volatile unsigned hud_version;
++
++void rg_display_set_hud(const char *text) // lines separated by '\n'
++{
++    int buf = !hud_buf, line = 0, col = 0;
++    memset(hud_mask[buf], 0, sizeof(hud_mask[buf]));
++    for (const char *s = text; s && *s && line < HUD_LINES; ++s)
++    {
++        if (*s == '\n')
++        {
++            line++, col = 0;
++            continue;
++        }
++        if (col >= HUD_COLS)
++            continue;
++        const uint8_t *ptr = font_basic8x8.data;
++        const rg_font_glyph_t *g = (const rg_font_glyph_t *)ptr;
++        while (g->code && g->code != (uint8_t)*s)
++        {
++            if (g->width)
++                ptr += ((g->width * g->height - 1) / 8) + 1;
++            ptr += sizeof(rg_font_glyph_t);
++            g = (const rg_font_glyph_t *)ptr;
++        }
++        for (int y = 0, bit = 0; g->code && y < g->height; ++y)
++            for (int x = 0; x < g->width; ++x, ++bit)
++                if ((g->data[bit / 8] & (0x80 >> (bit % 8))) && y + g->yOffset < 8 && x + g->xOffset < 8)
++                    hud_mask[buf][line * 9 + y + g->yOffset][col] |= 1 << (x + g->xOffset);
++        col++;
++    }
++    hud_buf = buf;
++    hud_len = text && *text;
++    hud_version++;
++}
++
++static void hud_overlay(uint16_t *lines, int width, int screen_y, int count)
++{
++    const int buf = hud_buf;
++    if (width < HUD_COLS * 8 + 2)
++        return;
++    for (int i = 0; i < count; ++i)
++    {
++        int row = screen_y + i - HUD_Y;
++        if (row < 0 || row >= HUD_ROWS)
++            continue;
++        uint16_t *out = lines + i * width;
++        for (int x = 0; x < HUD_COLS * 8 + 2; ++x) // half brightness, panel byte order
++        {
++            uint16_t px = __builtin_bswap16(out[x]);
++            out[x] = __builtin_bswap16((px >> 1) & 0x7BEF);
++        }
++        out += 1;
++        for (int c = 0; c < HUD_COLS; ++c, out += 8)
++            for (int x = 0, m = hud_mask[buf][row][c]; m; ++x, m >>= 1)
++                if (m & 1)
++                    out[x] = 0xEA67; // 0x67EA, byte swapped
++    }
++}
++
+ #define blend_pixels rg_blend_pixels // rg_scale_line.h holds the copy the PC test proves
+ 
+ // The frame being written: what a band (V2) must find again on the next call.
+@@ -386,6 +434,9 @@ static inline RG_WRITE_LINES_ATTR void write_lines(const rg_surface_t *update, c
+             }
+         }
+ 
++        if (need_update && hud_len)
++            hud_overlay(line_buffer, draw_width, display.screen.margins.top + draw_top + y - lines_to_copy, lines_to_copy);
++
+         if (need_update)
+         {
+             int left = display.screen.margins.left + draw_left;
+@@ -444,6 +495,13 @@ static inline void write_update(const rg_surface_t *update)
+     if (display.viewport.top < 0)
+         draw_height += display.viewport.top * 2;
+     (void)draw_height;
++    static unsigned hud_seen;
++    if (hud_seen != hud_version) // resend the HUD rows once
++    {
++        hud_seen = hud_version;
++        for (int y = HUD_Y; y < HUD_Y + HUD_ROWS; ++y)
++            screen_line_checksum[y] = 0;
++    }
+     frame_begin();
+     write_lines(update, update->data + update->offset + crop_top * update->stride, 0, 0, block_count);
+     frame_end();
+diff --git a/components/retro-go/rg_display.h b/components/retro-go/rg_display.h
+index 5543680..9e2c031 100644
+--- a/components/retro-go/rg_display.h
++++ b/components/retro-go/rg_display.h
+@@ -109,6 +109,7 @@ void rg_display_clear_except(int left, int top, int width, int height, uint16_t
+ void rg_display_clear(uint16_t color_le);
+ bool rg_display_sync(bool block);
+ void rg_display_force_redraw(void);
++void rg_display_set_hud(const char *text); // NULL hides it
+ void rg_display_submit(const rg_surface_t *update, uint32_t flags);
+ // A band of source rows of the frame `frame` describes (format, palette, width,
+ // height, stride; its data is not read): the display scales and sends it as soon
+diff --git a/components/retro-go/rg_gui.c b/components/retro-go/rg_gui.c
+index 2ad7070..67db755 100644
+--- a/components/retro-go/rg_gui.c
++++ b/components/retro-go/rg_gui.c
+@@ -48,6 +48,45 @@ static struct
+ #define SETTING_WIFI_SLOT   "Slot"
+ #define SETTING_LANGUAGE    "Language"
+ 
++void (*rg_gui_picker_home)(void);
++static bool wide_dialog, force_dialog_redraw;
++static void exit_hotkey(void);
++
++#define SLATE_BG      0x1926
++#define SLATE_BAR     0x29CA
++#define SLATE_BORDER  0x4AAD
++#define ACCENT        0x3DFF
++
++static void exit_hotkey(void)
++{
++    static int64_t since;
++    static bool busy;
++    const uint32_t keys = RG_KEY_L | RG_KEY_R;
++    if (busy || (rg_input_read_gamepad() & keys) != keys)
++    {
++        since = 0;
++        return;
++    }
++    if (!since)
++        since = rg_system_timer();
++    if (rg_system_timer() - since < 1000000)
++        return;
++    busy = true;
++    bool muted = rg_audio_get_mute(), wide = wide_dialog;
++    wide_dialog = false;
++    rg_audio_set_mute(true);
++    rg_input_wait_for_key(keys, false, 2000);
++    if (rg_gui_confirm("Exit Snes9x?", "Return to boot menu?", false))
++        rg_system_exit();
++    rg_audio_set_mute(muted);
++    wide_dialog = wide;
++    force_dialog_redraw = true;
++    busy = false;
++    since = 0;
++}
++
++void rg_gui_check_exit(void) { exit_hotkey(); }
++
+ static uint16_t *get_draw_buffer(int width, int height, rg_color_t fill_color)
+ {
+     size_t pixels = width * height;
+@@ -120,9 +159,16 @@ void rg_gui_init(void)
+     gui.show_clock = rg_settings_get_boolean(NS_GLOBAL, SETTING_CLOCK, false);
+     if (!rg_gui_set_language_id(rg_settings_get_number(NS_GLOBAL, SETTING_LANGUAGE, RG_LANG_DEFAULT)))
+         rg_gui_set_language_id(0);
+-    if (!rg_gui_set_font(rg_settings_get_number(NS_GLOBAL, SETTING_FONTTYPE, RG_FONT_DEFAULT)))
+-        rg_gui_set_font(0);
+-    rg_gui_set_theme(rg_settings_get_string(NS_GLOBAL, SETTING_THEME, NULL));
++    gui.font = fonts[RG_FONT_DEJAVU_12]; // not saved: the launcher keeps its own choice
++    gui.font_height = gui.font->height;
++    gui.style.box_background = SLATE_BG;
++    gui.style.box_header = ACCENT;
++    gui.style.box_border = SLATE_BORDER;
++    gui.style.item_standard = 0xE75E;
++    gui.style.item_disabled = 0x63B1;
++    gui.style.item_message = 0x9517;
++    gui.style.scrollbar = ACCENT;
++    gui.style.shadow = C_NONE;
+     gui.initialized = true;
+ }
+ 
+@@ -671,7 +717,7 @@ void rg_gui_draw_status_bars(void)
+     const rg_app_t *app = rg_system_get_app();
+     rg_stats_t stats = rg_system_get_stats();
+ 
+-    if (!app->initialized || app->isLauncher)
++    if (!app->initialized || app->isLauncher || !app->handlers.event)
+         return;
+ 
+     snprintf(header, max_len, "SPEED: %d%% (%d %d) / BUSY: %d%%",
+@@ -688,8 +734,8 @@ void rg_gui_draw_status_bars(void)
+         snprintf(footer, max_len, "Retro-Go %s", app->version);
+ 
+     // FIXME: Respect gui.margins (draw black background full screen_width, but pad the text if needed)
+-    rg_gui_draw_text(0, RG_GUI_TOP, gui.screen_width, header, C_WHITE, C_BLACK, 0);
+-    rg_gui_draw_text(0, RG_GUI_BOTTOM, gui.screen_width, footer, C_WHITE, C_BLACK, 0);
++    rg_gui_draw_text(0, RG_GUI_TOP, gui.screen_width, header, 0x9517, SLATE_BG, 0);
++    rg_gui_draw_text(0, RG_GUI_BOTTOM, gui.screen_width, footer, 0x9517, SLATE_BG, 0);
+ 
+     rg_gui_draw_icons();
+ }
+@@ -711,11 +757,11 @@ rg_rect_t rg_gui_draw_dialog(const char *title, const rg_gui_option_t *options,
+ 
+     const int sep_width = TEXT_RECT(": ", 0).width;
+     const int font_height = gui.font_height;
+-    const int max_box_width = 0.82f * gui.screen_width;
++    const int max_box_width = (wide_dialog ? 0.98f : 0.84f) * gui.screen_width;
+     const int max_box_height = 0.82f * gui.screen_height;
+-    const int box_padding = 6;
+-    const int row_padding_y = 0; // now handled by draw_text
+-    const int row_padding_x = 8;
++    const int box_padding = wide_dialog ? 2 : 7;
++    const int row_padding_y = wide_dialog ? 0 : 1;
++    const int row_padding_x = wide_dialog ? 5 : 9;
+     const int max_inner_width = max_box_width - sep_width - (row_padding_x + box_padding) * 2;
+ 
+     int box_x, box_y;
+@@ -807,8 +853,8 @@ rg_rect_t rg_gui_draw_dialog(const char *title, const rg_gui_option_t *options,
+             color = gui.style.item_disabled;
+ 
+         bool highlight = (options[i].flags & RG_DIALOG_FLAG_MODE_MASK) != RG_DIALOG_FLAG_SKIP && i == sel;
+-        fg = highlight ? gui.style.box_background : color;
+-        bg = highlight ? color : gui.style.box_background;
++        fg = highlight ? C_WHITE : color;
++        bg = highlight ? SLATE_BAR : gui.style.box_background;
+ 
+         if (y + row_height[i] >= box_y + box_height)
+             break;
+@@ -839,6 +885,8 @@ rg_rect_t rg_gui_draw_dialog(const char *title, const rg_gui_option_t *options,
+         rg_gui_draw_rect(xx + inner_width, yy, row_padding_x, height, 0, 0, bg);
+         rg_gui_draw_rect(x, y, inner_width + row_padding_x * 2, row_padding_y, 0, 0, bg);
+         rg_gui_draw_rect(x, yy + height, inner_width + row_padding_x * 2, row_padding_y, 0, 0, bg);
++        if (highlight)
++            rg_gui_draw_rect(x, y, 3, height + row_padding_y * 2, 0, 0, ACCENT);
+ 
+         y += height + row_padding_y * 2;
+     }
+@@ -1029,6 +1077,15 @@ intptr_t rg_gui_dialog(const char *title, const rg_gui_option_t *options_const,
+             redraw = true;
+         }
+ 
++        exit_hotkey();
++        if (force_dialog_redraw)
++        {
++            force_dialog_redraw = false;
++            if (!rg_system_get_app()->handlers.event)
++                rg_display_clear(C_BLACK);
++            redraw = true;
++        }
++
+         if (redraw)
+         {
+             rg_gui_draw_dialog(title, options, options_count, sel);
+@@ -1041,6 +1098,8 @@ intptr_t rg_gui_dialog(const char *title, const rg_gui_option_t *options_const,
+ 
+     rg_input_wait_for_key(joystick, false, 1000);
+     rg_display_force_redraw();
++    if (!rg_system_get_app()->handlers.event)
++        rg_display_clear(C_BLACK);
+     rg_system_set_menu_open(false);
+     // free(shadow_options);
+     free(shadow_text_buffer);
+@@ -1082,62 +1141,108 @@ typedef struct
+     bool (*validator)(const char *path);
+ } file_picker_opts_t;
+ 
+-static int file_picker_cb(const rg_scandir_t *entry, void *arg)
++static void picker_add(file_picker_opts_t *f, const char *name)
+ {
+-    file_picker_opts_t *f = arg;
+-    if (f->validator && !(f->validator)(entry->path))
+-        return RG_SCANDIR_SKIP;
+     rg_gui_option_t *options = realloc(f->options, (f->count + 2) * sizeof(rg_gui_option_t));
+     if (!options)
+-        return RG_SCANDIR_STOP;
+-    char *name = rg_bucket_insert(f->filenames, entry->basename, strlen(entry->basename) + 1);
++        return;
+     f->options = options;
+-    f->options[f->count++] = (rg_gui_option_t){(intptr_t)name, name, NULL, RG_DIALOG_FLAG_NORMAL, NULL};
++    char *copy = rg_bucket_insert(f->filenames, name, strlen(name) + 1);
++    if (copy)
++        f->options[f->count++] = (rg_gui_option_t){(intptr_t)copy, copy, NULL, RG_DIALOG_FLAG_NORMAL, NULL};
++}
++
++static bool picker_dirs_pass;
++
++static int picker_compare(const void *a, const void *b)
++{
++    return strcasecmp(((const rg_gui_option_t *)a)->label, ((const rg_gui_option_t *)b)->label);
++}
++
++static int file_picker_cb(const rg_scandir_t *entry, void *arg)
++{
++    file_picker_opts_t *f = arg;
++    if (entry->basename[0] == '.' || entry->is_dir != picker_dirs_pass)
++        return RG_SCANDIR_CONTINUE;
++    if (entry->is_dir)
++    {
++        char name[RG_PATH_MAX];
++        snprintf(name, sizeof(name), "%s/", entry->basename);
++        picker_add(f, name);
++    }
++    else if (!f->validator || f->validator(entry->path))
++        picker_add(f, entry->basename);
+     return RG_SCANDIR_CONTINUE;
+ }
+ 
+ char *rg_gui_file_picker(const char *title, const char *path, bool (*validator)(const char *path), bool browse_tree, bool none_option)
+ {
+-    file_picker_opts_t options = {
+-        .options = calloc(8, sizeof(rg_gui_option_t)),
+-        .count = 0,
+-        .filenames = rg_bucket_create(4096),
+-        .validator = validator,
+-    };
+-    char *filepath = NULL;
+-
++    char dir[RG_PATH_MAX], last[RG_PATH_MAX] = "", buffer[RG_PATH_MAX * 2 + 2] = "";
++    char *result = NULL;
++    snprintf(dir, sizeof(dir), "%s", path);
+     if (!title)
+         title = _("Select file");
+ 
+-    if (none_option)
+-        options.options[options.count++] = (rg_gui_option_t){0, _("<None>"), NULL, RG_DIALOG_FLAG_NORMAL, NULL};
+-
+-    // if (browse_tree)
+-    //     options.options[options.count++] = (rg_gui_option_t){0, "...", NULL, RG_DIALOG_FLAG_NORMAL, NULL};
+-
+-    if (!rg_storage_scandir(path, file_picker_cb, &options, 0) || options.count < 1)
+-    {
+-        rg_gui_alert(title, _("Folder is empty."));
+-        goto cleanup;
+-    }
+-    options.options[options.count] = (rg_gui_option_t)RG_DIALOG_END;
+-
+-    char *filename = (char *)rg_gui_dialog(title, options.options, 0);
+-    if (filename != (void *)RG_DIALOG_CANCELLED)
++    for (;;)
+     {
+-        char buffer[RG_PATH_MAX] = "";
+-        if (filename)
+-            snprintf(buffer, RG_PATH_MAX, "%s/%s", path, filename);
+-        filepath = strdup(buffer);
+-        // if (browse_tree && rg_storage_stat(filepath).is_dir)
+-        // {
+-        // }
++        file_picker_opts_t f = {calloc(8, sizeof(rg_gui_option_t)), 0, rg_bucket_create(4096), validator};
++        if (none_option)
++            f.options[f.count++] = (rg_gui_option_t){0, _("<None>"), NULL, RG_DIALOG_FLAG_NORMAL, NULL};
++        if (strcmp(dir, path) != 0)
++            picker_add(&f, "../");
++        for (int pass = browse_tree ? 0 : 1; pass < 2; ++pass)
++        {
++            picker_dirs_pass = pass == 0;
++            size_t first = f.count;
++            rg_storage_scandir(dir, file_picker_cb, &f, 0);
++            qsort(f.options + first, f.count - first, sizeof(rg_gui_option_t), picker_compare);
++        }
++        if (!f.count)
++            f.options[f.count++] = (rg_gui_option_t){0, _("Folder is empty."), NULL, RG_DIALOG_FLAG_MESSAGE, NULL};
++        f.options[f.count] = (rg_gui_option_t)RG_DIALOG_END;
++
++        int sel = 0;
++        for (size_t i = 0; i < f.count; ++i)
++            if (strcmp(f.options[i].label, last) == 0)
++                sel = i;
++
++        wide_dialog = true;
++        intptr_t ret = rg_gui_dialog(title, f.options, sel);
++        wide_dialog = false;
++
++        bool done = false;
++        const char *name = (ret == RG_DIALOG_CANCELLED) ? NULL : (const char *)ret;
++        if (ret == RG_DIALOG_CANCELLED)
++        {
++            if (rg_gui_picker_home)
++                rg_gui_picker_home();
++            else
++                done = true;
++        }
++        else if (!name) // <None>
++            done = true, result = strdup("");
++        else if (strcmp(name, "../") == 0)
++        {
++            char *slash = strrchr(dir, '/');
++            snprintf(last, sizeof(last), "%s/", slash + 1);
++            *slash = 0;
++        }
++        else if (name[strlen(name) - 1] == '/')
++        {
++            size_t len = strlen(dir);
++            snprintf(dir + len, sizeof(dir) - len, "/%.*s", (int)strlen(name) - 1, name);
++            last[0] = 0;
++        }
++        else
++        {
++            snprintf(buffer, sizeof(buffer), "%s/%s", dir, name);
++            done = true, result = strdup(buffer);
++        }
++        rg_bucket_free(f.filenames);
++        free(f.options);
++        if (done)
++            return result;
+     }
+-
+-cleanup:
+-    rg_bucket_free(options.filenames);
+-    free(options.options);
+-    return filepath;
+ }
+ 
+ void rg_gui_draw_input_screen(const char *title, const char *message, const char *input_buffer,
+@@ -1631,13 +1736,33 @@ static rg_gui_event_t debug_hud_cb(rg_gui_option_t *option, rg_gui_event_t event
+ }
+ 
+ static rg_gui_event_t speedup_update_cb(rg_gui_option_t *option, rg_gui_event_t event)
++{
++    // Positions 0..8 are 0.1x..0.9x, then 0.05x steps from 1.00x (9) to 2.50x (39)
++    int pct = (int)(rg_system_get_app_speed() * 100.f + 0.5f);
++    int pos = pct < 100 ? RG_MAX(0, pct / 10 - 1) : 9 + (pct - 100) / 5;
++    if (event == RG_DIALOG_PREV || event == RG_DIALOG_NEXT)
++    {
++        pos += (event == RG_DIALOG_NEXT) ? 1 : -1;
++        pos = RG_MIN(39, RG_MAX(0, pos));
++        pct = pos < 9 ? (pos + 1) * 10 : 100 + (pos - 9) * 5;
++        rg_system_set_app_speed(pct / 100.f);
++    }
++    sprintf(option->value, "%d.%02dx", pct / 100, pct % 100);
++    return RG_DIALOG_VOID;
++}
++
++rg_gui_event_t rg_gui_frameskip_cb(rg_gui_option_t *option, rg_gui_event_t event)
+ {
+     if (event == RG_DIALOG_PREV || event == RG_DIALOG_NEXT)
+     {
+-        float change = (event == RG_DIALOG_NEXT) ? 0.5f : -0.5f;
+-        rg_system_set_app_speed(rg_system_get_app_speed() + change);
++        int v = rg_frameskip_user + (event == RG_DIALOG_NEXT ? 1 : -1);
++        rg_frameskip_user = v > RG_FRAMESKIP_MAX ? -1 : v < -1 ? RG_FRAMESKIP_MAX : v;
++        rg_settings_set_number(NS_APP, "frameskip", rg_frameskip_user);
+     }
+-    sprintf(option->value, "%.1fx", rg_system_get_app_speed());
++    if (rg_frameskip_user < 0)
++        strcpy(option->value, _("Auto"));
++    else
++        sprintf(option->value, "%d", rg_frameskip_user);
+     return RG_DIALOG_VOID;
+ }
+ 
+@@ -2086,6 +2208,7 @@ void rg_gui_options_menu(void)
+         {0, _("Filter"),        "-", RG_DIALOG_FLAG_NORMAL, &filter_update_cb},
+         {0, _("Border"),        "-", RG_DIALOG_FLAG_NORMAL, &border_update_cb},
+         {0, _("Speed"),         "-", RG_DIALOG_FLAG_NORMAL, &speedup_update_cb},
++        {0, _("Frame skip"),    "-", RG_DIALOG_FLAG_NORMAL, &rg_gui_frameskip_cb},
+         {0, _("Debug HUD"),     "-", RG_DIALOG_FLAG_NORMAL, &debug_hud_cb},
+         // {0, _("Misc options"),  NULL, RG_DIALOG_FLAG_NORMAL, &misc_options_cb},
+         #if CONFIG_IDF_TARGET_ESP32 || CONFIG_IDF_TARGET_ESP32S3 // && !RG_BUILD_RELEASE
+@@ -2124,7 +2247,6 @@ void rg_gui_about_menu(void)
+         {4, _("Options"), NULL, have_option_btn ? RG_DIALOG_FLAG_HIDDEN : RG_DIALOG_FLAG_NORMAL , NULL},
+         // {1, _("View credits", NULL, RG_DIALOG_FLAG_NORMAL, NULL},
+         {5, _("System monitor"), NULL, RG_DIALOG_FLAG_NORMAL, NULL},
+-        {2, _("Debug menu"), NULL, RG_DIALOG_FLAG_NORMAL, NULL},
+         {3, _("Reset settings"), NULL, RG_DIALOG_FLAG_NORMAL, NULL},
+         RG_DIALOG_END,
+     };
+@@ -2483,7 +2605,6 @@ void rg_gui_game_menu(void)
+     bool have_option_btn = rg_input_key_is_present(RG_KEY_OPTION);
+     const rg_gui_option_t choices[] = {
+         {1000, _("Save & Continue"), NULL, RG_DIALOG_FLAG_NORMAL, NULL},
+-        {2000, _("Save & Quit"),     NULL, RG_DIALOG_FLAG_NORMAL, NULL},
+         {3001, _("Load game"),       NULL, RG_DIALOG_FLAG_NORMAL, NULL},
+         {3000, _("Reset"),           NULL, RG_DIALOG_FLAG_NORMAL, NULL},
+         #ifdef RG_ENABLE_NETPLAY
+@@ -2492,14 +2613,17 @@ void rg_gui_game_menu(void)
+         {5500, _("Options"),         NULL, have_option_btn ? RG_DIALOG_FLAG_HIDDEN : RG_DIALOG_FLAG_NORMAL, NULL},
+         {5800, _("System monitor"),  NULL, RG_DIALOG_FLAG_NORMAL, NULL},
+         {6000, _("About"),           NULL, RG_DIALOG_FLAG_NORMAL, NULL},
+-        {7000, _("Quit"),            NULL, RG_DIALOG_FLAG_NORMAL, NULL},
++        {8000, _("Exit"),            NULL, RG_DIALOG_FLAG_NORMAL, NULL},
+         RG_DIALOG_END
+     };
+     int slot, sel;
+ 
+     rg_audio_set_mute(true);
+ 
+-    sel = rg_gui_dialog("Retro-Go", choices, 0);
++    sel = rg_gui_dialog("Snes9x", choices, 0);
++
++    if (sel == 8000) // restart without a ROM: back to the picker
++        rg_system_switch_app("snes9x", "snes", "", 0);
+ 
+     if (sel == 3000)
+     {
+diff --git a/components/retro-go/rg_gui.h b/components/retro-go/rg_gui.h
+index 1b8a419..45f0afc 100644
+--- a/components/retro-go/rg_gui.h
++++ b/components/retro-go/rg_gui.h
+@@ -134,6 +134,9 @@ void rg_gui_draw_input_screen(const char *title, const char *message, const char
+ intptr_t rg_gui_dialog(const char *title, const rg_gui_option_t *options, int selected_index);
+ bool rg_gui_confirm(const char *title, const char *message, bool default_yes);
+ void rg_gui_alert(const char *title, const char *message);
++extern void (*rg_gui_picker_home)(void);
++void rg_gui_check_exit(void);
++rg_gui_event_t rg_gui_frameskip_cb(rg_gui_option_t *option, rg_gui_event_t event);
+ char *rg_gui_file_picker(const char *title, const char *path, bool (*validator)(const char *path), bool browse_tree, bool none_option);
+ char *rg_gui_input_str(const char *title, const char *message, const char *default_value);
+ int rg_gui_input_char(const rg_keyboard_layout_t *map);
+diff --git a/components/retro-go/rg_input.c b/components/retro-go/rg_input.c
+index 7a19557..572808c 100644
+--- a/components/retro-go/rg_input.c
++++ b/components/retro-go/rg_input.c
+@@ -70,6 +70,9 @@ static size_t console_line_len = 0;
+ static char console_action[RG_PATH_MAX + 64];
+ static volatile bool console_action_pending = false;
+ #endif
++#ifdef RG_GAMEPAD_BOARD_HEADER
++#include RG_GAMEPAD_BOARD_HEADER
++#endif
+ static bool input_task_running = false;
+ static uint32_t gamepad_state = -1; // _Atomic
+ static uint32_t gamepad_mapped = 0;
+@@ -231,6 +234,10 @@ bool rg_input_read_gamepad_raw(uint32_t *out)
+     }
+ #endif
+ 
++#ifdef RG_GAMEPAD_BOARD_HEADER
++    state |= board_pad_read();
++#endif
++
+ #if defined(RG_GAMEPAD_VIRT_MAP)
+     for (size_t i = 0; i < RG_COUNT(keymap_virt); ++i)
+     {
+@@ -900,6 +907,11 @@ void rg_input_init(void)
+ #endif
+ 
+ 
++#ifdef RG_GAMEPAD_BOARD_HEADER
++    board_pad_init();
++    gamepad_mapped |= BOARD_PAD_KEYS;
++#endif
++
+ #if RG_BATTERY_DRIVER == 1 /* ADC */
+     RG_LOGI("Initializing ADC battery driver...");
+     if (RG_BATTERY_ADC_UNIT == ADC_UNIT_1)
+diff --git a/components/retro-go/rg_system.c b/components/retro-go/rg_system.c
+index 207b9cc..0358181 100644
+--- a/components/retro-go/rg_system.c
++++ b/components/retro-go/rg_system.c
+@@ -95,6 +95,7 @@ static RTC_NOINIT_ATTR panic_trace_t panicTrace;
+ static RTC_NOINIT_ATTR time_t rtcValue;
+ static bool panicTraceCleared = false;
+ static bool exitCalled = false;
++int rg_frameskip_user = -1;
+ static int overclockLevel, overclockMhz;
+ static uint32_t indicators;
+ static rg_color_t ledColor = -1;
+@@ -157,6 +158,10 @@ static bool update_boot_config(const char *partition, const char *name, const ch
+     // Check if the OTA settings are already correct, and if so do not call esp_ota_set_boot_partition
+     // This is simply to avoid an unecessary flash write...
+     const esp_partition_t *current = esp_ota_get_boot_partition();
++#ifdef RG_APP_LAUNCHER_FALLBACK
++    if (partition && strcmp(partition, RG_APP_LAUNCHER) == 0 && !rg_system_have_app(partition))
++        partition = RG_APP_LAUNCHER_FALLBACK;
++#endif
+     if (partition && (!current || strncmp(current->label, partition, 16) != 0))
+     {
+         esp_err_t err = esp_ota_set_boot_partition(esp_partition_find_first(
+@@ -290,6 +295,9 @@ void rg_system_set_menu_open(bool open)
+ {
+     menuOpen = RG_MAX(0, menuOpen + (open ? 1 : -1));
+     menuEpoch++;
++    if (open)
++        rg_display_set_hud(NULL);
++    hud_next = 0;
+ }
+ 
+ static void update_indicators(bool reset_animation)
+@@ -638,7 +646,9 @@ rg_app_t *rg_system_init(int sampleRate, const rg_handlers_t *handlers, void *_u
+     rg_task_create("rg_sysmon", &system_monitor_task, NULL, 3 * 1024, RG_TASK_PRIORITY_5, -1);
+     app.initialized = true;
+ 
++#ifndef RG_NO_SD_FIRMWARE_UPDATE
+     rg_update_check(); /* firmware update from the SD card (rg_update.c) */
++#endif
+ 
+     update_memory_statistics();
+     RG_LOGI("Available memory: %d/%d + %d/%d", statistics.freeMemoryInt / 1024, statistics.totalMemoryInt / 1024,
+@@ -949,6 +959,8 @@ void rg_system_set_debug_hud(bool enabled)
+ {
+     hud_enabled = enabled;
+     hud_next = 0;
++    if (!enabled)
++        rg_display_set_hud(NULL);
+     rg_settings_set_number(NS_GLOBAL, SETTING_DEBUG_HUD, enabled);
+     if (!enabled)
+         rg_display_force_redraw(); // repaints the bars over the old text
+@@ -966,17 +978,15 @@ void rg_system_set_hud_text(const char *text)
+ 
+ static void draw_debug_hud(void)
+ {
+-    // Drawn from the app's main task between frames, only when the display task is idle
+-    // (rg_gui_draw_text blocks on pending updates). The text goes in the left letterbox
+-    // bar, which the display task never rewrites; with a narrow bar it overlaps the game.
+-    if (rg_system_timer() < hud_next || !rg_display_sync(false))
++    // The display task composites the glyphs into the outgoing lines: no box, no flicker
++    if (menuOpen > 0 || rg_system_timer() < hud_next)
+         return;
+     hud_next = rg_system_timer() + 1000000;
+-    char text[256];
+-    snprintf(text, sizeof(text), "FPS %3.0f\nDRW %3.0f\nSKP %3.0f\nBSY %3.0f\nMEM %3d\n%s",
+-             statistics.totalFPS, statistics.fullFPS + statistics.partialFPS, statistics.skippedFPS,
+-             statistics.busyPercent, statistics.freeMemoryInt / 1024, hud_extra);
+-    rg_gui_draw_text(0, 0, 0, text, C_YELLOW, C_BLACK, RG_TEXT_MONOSPACE | RG_TEXT_MULTILINE);
++    char text[64];
++    snprintf(text, sizeof(text), "FPS%d\nDRW%d\nSKP%d\nBSY%d\nMEM%d", (int)(statistics.totalFPS + .5f),
++             (int)(statistics.fullFPS + statistics.partialFPS + .5f), (int)(statistics.skippedFPS + .5f),
++             (int)(statistics.busyPercent + .5f), statistics.freeMemoryInt / 1024);
++    rg_display_set_hud(text);
+ }
+ 
+ void rg_system_tick(int busyTime)
+@@ -1136,6 +1146,9 @@ bool rg_system_sdapp_available(const char *app)
+ // word on the screen when the partition is the running app's own).
+ const char *rg_system_sdapp_install(const char *app)
+ {
++#ifdef RG_NO_SD_FIRMWARE_UPDATE
++    return NULL;
++#endif
+     const esp_partition_t *slot = NULL;
+     char path[RG_PATH_MAX];
+     esp_app_desc_t in_file, in_slot;
+@@ -1396,15 +1409,7 @@ bool rg_system_get_indicator_mask(rg_indicator_t indicator)
+ 
+ bool rg_system_set_led_color(rg_color_t color)
+ {
+-    ledColor = color;
+-#if defined(RG_GPIO_LED)
+-    int value = color > 0; // GPIO LED doesn't support colors, so any color = on
+-    #if defined(RG_GPIO_LED_INVERT)
+-    value = !value;
+-    #endif
+-    if (RG_GPIO_LED != GPIO_NUM_NC)
+-        return gpio_set_level(RG_GPIO_LED, value) == ESP_OK;
+-#endif
++    ledColor = color; // no LED on this board: GPIO48 is the LCD clock
+     return true;
+ }
+ 
+diff --git a/components/retro-go/rg_system.h b/components/retro-go/rg_system.h
+index 2f1f47f..a9a648b 100644
+--- a/components/retro-go/rg_system.h
++++ b/components/retro-go/rg_system.h
+@@ -264,6 +264,8 @@ rg_app_t *rg_system_get_app(void);
+ // rg_config_t rg_system_get_config(void);
+ rg_stats_t rg_system_get_stats(void);
+ void rg_system_set_menu_open(bool open);
++#define RG_FRAMESKIP_MAX 5
++extern int rg_frameskip_user; // -1 = Auto
+ 
+ // Speed and Overclock
+ void rg_system_set_app_speed(float speed);
+diff --git a/components/retro-go/targets/snes9x-wrapper/config.h b/components/retro-go/targets/snes9x-wrapper/config.h
+new file mode 100644
+index 0000000..2f932ad
+--- /dev/null
++++ b/components/retro-go/targets/snes9x-wrapper/config.h
+@@ -0,0 +1,86 @@
++// ESP32-S3-N16R8 SNES board: overlay for Retro-Go
++#include <sdkconfig.h>
++#ifndef CONFIG_SD_SCK_PIN
++#define CONFIG_SD_SCK_PIN 13
++#endif
++
++#define RG_TARGET_NAME              "S3-SNES"
++
++// Exit goes to the first of these that exists in the flashed partition table
++#define RG_APP_LAUNCHER             "boot-menu"
++#define RG_APP_LAUNCHER_FALLBACK    "launcher"
++
++// Never write app partitions from files on the SD card
++#define RG_NO_SD_FIRMWARE_UPDATE    1
++
++// microSD (SPI3)
++#define RG_STORAGE_ROOT             "/sd"
++#define RG_STORAGE_SDSPI_HOST       SPI3_HOST
++#define RG_STORAGE_SDSPI_SPEED      SDMMC_FREQ_DEFAULT
++#define RG_GPIO_SDSPI_MISO          GPIO_NUM_9
++#define RG_GPIO_SDSPI_MOSI          GPIO_NUM_11
++#define RG_GPIO_SDSPI_CS            GPIO_NUM_10
++#define RG_GPIO_SDSPI_CLK           CONFIG_SD_SCK_PIN
++
++#define SNES_SCK_IS(p)  (CONFIG_SD_SCK_PIN == (p))
++_Static_assert(!(SNES_SCK_IS(1) || SNES_SCK_IS(2) || SNES_SCK_IS(5) || SNES_SCK_IS(6)),
++               "SD SCK must not be GPIO 1, 2, 5 or 6");
++_Static_assert(!(SNES_SCK_IS(3) || (CONFIG_SD_SCK_PIN >= 7 && CONFIG_SD_SCK_PIN <= 12) || SNES_SCK_IS(4) ||
++                 (CONFIG_SD_SCK_PIN >= 14 && CONFIG_SD_SCK_PIN <= 20) ||
++                 (CONFIG_SD_SCK_PIN >= 22 && CONFIG_SD_SCK_PIN <= 37) ||
++                 (CONFIG_SD_SCK_PIN >= 39 && CONFIG_SD_SCK_PIN <= 42) || SNES_SCK_IS(47) || SNES_SCK_IS(48)),
++               "SD SCK collides with another device, flash/PSRAM, or a missing GPIO");
++
++// Audio: MAX98357A
++#define RG_AUDIO_USE_INT_DAC        0
++#define RG_AUDIO_USE_EXT_DAC        1
++#define RG_GPIO_SND_I2S_BCK         41
++#define RG_GPIO_SND_I2S_WS          42
++#define RG_GPIO_SND_I2S_DATA        40
++
++// Video: ILI9341 320x240 SPI, CS tied to GND
++#define RG_SCREEN_DRIVER            0
++#define RG_SCREEN_HOST              SPI2_HOST
++#define RG_SCREEN_SPEED             SPI_MASTER_FREQ_40M
++#define RG_SCREEN_BACKLIGHT         1
++#define RG_SCREEN_WIDTH             320
++#define RG_SCREEN_HEIGHT            240
++#define RG_SCREEN_ROTATE            0
++#define RG_SCREEN_VISIBLE_AREA      {0, 0, 0, 0}
++#define RG_SCREEN_SAFE_AREA         {0, 0, 0, 0}
++#define RG_GPIO_LCD_MISO            GPIO_NUM_NC
++#define RG_GPIO_LCD_MOSI            GPIO_NUM_12
++#define RG_GPIO_LCD_CLK             GPIO_NUM_48
++#define RG_GPIO_LCD_CS              GPIO_NUM_NC
++#define RG_GPIO_LCD_DC              GPIO_NUM_47
++#define RG_GPIO_LCD_RST             GPIO_NUM_3
++#define RG_GPIO_LCD_BCKL            GPIO_NUM_39
++// MADCTL 0x68: right way up, unmirrored (verified on the board)
++#define RG_SCREEN_INIT()                                                                                         \
++    ILI9341_CMD(0xCF, 0x00, 0xc3, 0x30);                                                                         \
++    ILI9341_CMD(0xED, 0x64, 0x03, 0x12, 0x81);                                                                   \
++    ILI9341_CMD(0xE8, 0x85, 0x00, 0x78);                                                                         \
++    ILI9341_CMD(0xCB, 0x39, 0x2c, 0x00, 0x34, 0x02);                                                             \
++    ILI9341_CMD(0xF7, 0x20);                                                                                     \
++    ILI9341_CMD(0xEA, 0x00, 0x00);                                                                               \
++    ILI9341_CMD(0xC0, 0x1B);                                                                                     \
++    ILI9341_CMD(0xC1, 0x12);                                                                                     \
++    ILI9341_CMD(0xC5, 0x32, 0x3C);                                                                               \
++    ILI9341_CMD(0xC7, 0x91);                                                                                     \
++    ILI9341_CMD(0x36, 0x68);                                                                                     \
++    ILI9341_CMD(0xB1, 0x00, 0x10);                                                                               \
++    ILI9341_CMD(0xB6, 0x0A, 0xA2);                                                                               \
++    ILI9341_CMD(0xF6, 0x01, 0x30);                                                                               \
++    ILI9341_CMD(0xF2, 0x00);                                                                                     \
++    ILI9341_CMD(0x26, 0x01);                                                                                     \
++    ILI9341_CMD(0xE0, 0x0F, 0x31, 0x2B, 0x0C, 0x0E, 0x08, 0x4E, 0xF1, 0x37, 0x07, 0x10, 0x03, 0x0E, 0x09, 0x00); \
++    ILI9341_CMD(0xE1, 0x00, 0x0E, 0x14, 0x03, 0x11, 0x07, 0x31, 0xC1, 0x48, 0x08, 0x0F, 0x0C, 0x31, 0x36, 0x0F);
++
++// Controller: 0 = PS1 (default; GPIO 1/2/5/6/7 untouched), 1 = Genesis
++#define SNES_PAD_GENESIS            0
++#define RG_GAMEPAD_BOARD_HEADER     "targets/snes9x-wrapper/pad.h"
++// Select+Start = menu (PS1 L2 = menu, R2 = options)
++#define RG_GAMEPAD_VIRT_MAP {{RG_KEY_MENU, .src = RG_KEY_START | RG_KEY_SELECT}}
++#define RG_RECOVERY_BTN             RG_KEY_MENU
++
++#define RG_BATTERY_DRIVER           0
+diff --git a/components/retro-go/targets/snes9x-wrapper/env.py b/components/retro-go/targets/snes9x-wrapper/env.py
+new file mode 100644
+index 0000000..97c1975
+--- /dev/null
++++ b/components/retro-go/targets/snes9x-wrapper/env.py
+@@ -0,0 +1,2 @@
++IDF_TARGET = "esp32s3"
++FW_FORMAT = "none"
+diff --git a/components/retro-go/targets/snes9x-wrapper/pad.h b/components/retro-go/targets/snes9x-wrapper/pad.h
+new file mode 100644
+index 0000000..f255daf
+--- /dev/null
++++ b/components/retro-go/targets/snes9x-wrapper/pad.h
+@@ -0,0 +1,100 @@
++/* PS1 pad, bit-banged. DI = data FROM pad, DO = command TO pad. */
++#pragma once
++#include <driver/gpio.h>
++#include <rom/ets_sys.h>
++#include <esp_ota_ops.h>
++#include <esp_partition.h>
++#include <esp_system.h>
++#include <esp_timer.h>
++#define PAD_BOOT GPIO_NUM_0
++#define PAD_DI  GPIO_NUM_15
++#define PAD_DO  GPIO_NUM_16
++#define PAD_CS  GPIO_NUM_17
++#define PAD_CLK GPIO_NUM_18
++#define BOARD_PAD_KEYS (RG_KEY_UP|RG_KEY_DOWN|RG_KEY_LEFT|RG_KEY_RIGHT|RG_KEY_A|RG_KEY_B|RG_KEY_X|RG_KEY_Y| \
++                        RG_KEY_L|RG_KEY_R|RG_KEY_START|RG_KEY_SELECT|RG_KEY_MENU|RG_KEY_OPTION)
++
++static uint8_t pad_xfer(uint8_t out)
++{
++    uint8_t in = 0;
++    for (int i = 0; i < 8; i++) {
++        gpio_set_level(PAD_DO, (out >> i) & 1);
++        gpio_set_level(PAD_CLK, 0);
++        ets_delay_us(4);
++        gpio_set_level(PAD_CLK, 1);
++        in |= gpio_get_level(PAD_DI) << i;
++        ets_delay_us(4);
++    }
++    ets_delay_us(10);
++    return in;
++}
++
++/* Hold BOOT for 3 s anywhere: go to boot-menu, else launcher */
++static void boot_hold_check(void)
++{
++    static int64_t since;
++    if (gpio_get_level(PAD_BOOT)) {
++        since = 0;
++        return;
++    }
++    int64_t now = esp_timer_get_time();
++    if (!since)
++        since = now;
++    if (now - since < 3000000)
++        return;
++    since = 0;
++    const esp_partition_t *p = esp_partition_find_first(ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_ANY, "boot-menu");
++    if (!p)
++        p = esp_partition_find_first(ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_ANY, "launcher");
++    if (p && esp_ota_set_boot_partition(p) == ESP_OK)
++        esp_restart();
++}
++
++static void board_pad_init(void)
++{
++    gpio_reset_pin(PAD_BOOT);
++    gpio_set_direction(PAD_BOOT, GPIO_MODE_INPUT);
++    gpio_set_pull_mode(PAD_BOOT, GPIO_PULLUP_ONLY);
++    const gpio_num_t outs[] = {PAD_DO, PAD_CS, PAD_CLK};
++    for (int i = 0; i < 3; i++) {
++        gpio_reset_pin(outs[i]);
++        gpio_set_level(outs[i], 1);
++        gpio_set_direction(outs[i], GPIO_MODE_OUTPUT);
++    }
++    gpio_reset_pin(PAD_DI);
++    gpio_set_direction(PAD_DI, GPIO_MODE_INPUT);
++    gpio_set_pull_mode(PAD_DI, GPIO_PULLUP_ONLY);
++}
++
++static uint32_t board_pad_read(void)
++{
++    static const uint32_t map[16] = {
++        RG_KEY_SELECT, 0, 0, RG_KEY_START, RG_KEY_UP, RG_KEY_RIGHT, RG_KEY_DOWN, RG_KEY_LEFT,
++        RG_KEY_MENU /*L2*/, RG_KEY_OPTION /*R2*/, RG_KEY_L, RG_KEY_R,
++        RG_KEY_X /*Triangle*/, RG_KEY_A /*Circle*/, RG_KEY_B /*Cross*/, RG_KEY_Y /*Square*/};
++    uint8_t d[8] = {0};
++    uint32_t state = 0;
++    boot_hold_check();
++    gpio_set_level(PAD_CS, 0);
++    ets_delay_us(16);
++    pad_xfer(0x01);
++    uint8_t id = pad_xfer(0x42);
++    uint8_t ready = pad_xfer(0x00);
++    int n = (id == 0x73 || id == 0x79) ? 6 : 2;
++    for (int i = 0; i < n; i++)
++        d[i] = pad_xfer(0x00);
++    gpio_set_level(PAD_CS, 1);
++    if (ready != 0x5A || id == 0xFF)
++        return 0;
++    uint16_t bits = ~(d[0] | (d[1] << 8));
++    for (int i = 0; i < 16; i++)
++        if (bits & (1 << i))
++            state |= map[i];
++    if (n == 6) { /* left stick as D-pad */
++        if (d[4] < 0x40) state |= RG_KEY_LEFT;
++        if (d[4] > 0xC0) state |= RG_KEY_RIGHT;
++        if (d[5] < 0x40) state |= RG_KEY_UP;
++        if (d[5] > 0xC0) state |= RG_KEY_DOWN;
++    }
++    return state;
++}
+diff --git a/retro-core/components/snes9x/src/gfx.c b/retro-core/components/snes9x/src/gfx.c
+index 4e301ff..d91eebc 100644
+--- a/retro-core/components/snes9x/src/gfx.c
++++ b/retro-core/components/snes9x/src/gfx.c
+@@ -1,3 +1,5 @@
++#include <esp_heap_caps.h>
++#define PSMALLOC(n) heap_caps_malloc((n), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)
+ /* This file is part of Snes9x. See LICENSE file. */
+ 
+ #include "snes9x.h"
+@@ -192,7 +194,7 @@ bool S9xInitGFX(void)
+    S9xFixColourBrightness();
+ 
+ #ifndef NO_ZERO_LUT
+-   if (!(GFX.ZERO = (uint16_t*) malloc(sizeof(uint16_t) * 0x10000)))
++   if (!(GFX.ZERO = (uint16_t*) PSMALLOC(sizeof(uint16_t) * 0x10000)))
+       return false;
+ 
+    /* Build a lookup table that if the top bit of the color value is zero
+diff --git a/retro-core/components/snes9x/src/memmap.c b/retro-core/components/snes9x/src/memmap.c
+index 2aeafec..e6f8b69 100644
+--- a/retro-core/components/snes9x/src/memmap.c
++++ b/retro-core/components/snes9x/src/memmap.c
+@@ -1,3 +1,5 @@
++#include <esp_heap_caps.h>
++#define PSMALLOC(n) heap_caps_malloc((n), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)
+ /* This file is part of Snes9x. See LICENSE file. */
+ 
+ #include <stdio.h>
+@@ -140,20 +142,20 @@ static void Sanitize(char* str, size_t bufsize)
+ /**********************************************************************************************/
+ bool S9xInitMemory(void)
+ {
+-   Memory.RAM   = (uint8_t*)malloc(RAM_SIZE);
+-   Memory.SRAM  = (uint8_t*)malloc(SRAM_SIZE);
+-   Memory.VRAM  = (uint8_t*)malloc(VRAM_SIZE);
++   Memory.RAM   = (uint8_t*)PSMALLOC(RAM_SIZE);
++   Memory.SRAM  = (uint8_t*)PSMALLOC(SRAM_SIZE);
++   Memory.VRAM  = (uint8_t*)PSMALLOC(VRAM_SIZE);
+    // (Tried in internal SRAM on 2026-09-14: no measurable gain - the Mode 7
+    // and tile loops are instruction-bound, not VRAM-latency-bound - and a
+    // heap-layout-dependent corruption appeared with SMW/Kart. Left in PSRAM.)
+-   Memory.FillRAM = (uint8_t*)malloc(0x8000);
++   Memory.FillRAM = (uint8_t*)PSMALLOC(0x8000);
+ 
+    Memory.Map = (uint8_t**)calloc(MEMMAP_NUM_BLOCKS, sizeof(uint8_t*));
+    Memory.MapInfo = (SMapInfo*)calloc(MEMMAP_NUM_BLOCKS, sizeof(SMapInfo));
+ 
+    IPPU.ScreenColors = (uint16_t *)calloc(256 * 9, sizeof(uint16_t));
+    IPPU.DirectColors = IPPU.ScreenColors + 256;
+-   IPPU.TileCache = (uint8_t*) calloc(MAX_2BIT_TILES, 128);
++   IPPU.TileCache = (uint8_t*) heap_caps_calloc(MAX_2BIT_TILES, 128, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    IPPU.TileCached = (uint8_t*) calloc(MAX_2BIT_TILES, 1);
+ 
+    bytes0x2000 = (uint8_t *)malloc(0x2000);
+@@ -164,7 +166,7 @@ bool S9xInitMemory(void)
+    for (const size_t *size = AllocSizes; *size && !Memory.ROM; ++size)
+    {
+       Memory.ROM_AllocSize = *size + 0x10000 + 0x200; // Extra 64KB for mapping purposes
+-      Memory.ROM = (uint8_t *)malloc(Memory.ROM_AllocSize);
++      Memory.ROM = (uint8_t *)PSMALLOC(Memory.ROM_AllocSize);
+    }
+ 
+    if (!Memory.RAM || !Memory.SRAM || !Memory.VRAM || !Memory.ROM || !Memory.Map || !Memory.MapInfo
+diff --git a/retro-core/components/snes9x/src/soundux.c b/retro-core/components/snes9x/src/soundux.c
+index 3e77475..5a5f3c5 100644
+--- a/retro-core/components/snes9x/src/soundux.c
++++ b/retro-core/components/snes9x/src/soundux.c
+@@ -16,6 +16,13 @@
+ #define CLIP16(v) \
+ (v) = (((v) <= -32768) ? -32768 : (((v) >= 32767) ? 32767 : (v)))
+ 
++/* Integer soft knee above -1.2 dBFS for the final output (runs with the mixer, core 1) */
++#define SOFTCLIP(v) do { \
++   (v) >>= 1; /* 6 dB headroom */ \
++   if ((v) > 28672) { (v) = 28672 + (((v) - 28672) >> 2); if ((v) > 32767) (v) = 32767; } \
++   else if ((v) < -28672) { (v) = -28672 - ((-28672 - (v)) >> 2); if ((v) < -32768) (v) = -32768; } \
++} while (0)
++
+ #define CLIP8(v) \
+ (v) = (((v) <= -128) ? -128 : (((v) >= 127) ? 127 : (v)))
+ 
+@@ -783,7 +789,7 @@ void S9xMixSamples(int16_t* buffer, int32_t sample_count)
+                SoundData.echo_ptr = 0;
+ 
+             I = (MixBuffer[J] * SoundData.master_volume [J & 1] + E * SoundData.echo_volume [J & 1]) / VOL_DIV16;
+-            CLIP16(I);
++            SOFTCLIP(I);
+             buffer[J] = I;
+          }
+       }
+@@ -811,7 +817,7 @@ void S9xMixSamples(int16_t* buffer, int32_t sample_count)
+                SoundData.echo_ptr = 0;
+ 
+             I = (MixBuffer[J] * SoundData.master_volume [J & 1] + E * SoundData.echo_volume [J & 1]) / VOL_DIV16;
+-            CLIP16(I);
++            SOFTCLIP(I);
+             buffer[J] = I;
+          }
+       }
+@@ -822,7 +828,7 @@ void S9xMixSamples(int16_t* buffer, int32_t sample_count)
+       for (J = 0; J < sample_count; J++)
+       {
+          I = (MixBuffer[J] * SoundData.master_volume [J & 1]) / VOL_DIV16;
+-         CLIP16(I);
++         SOFTCLIP(I);
+          buffer[J] = I;
+       }
+    }
+@@ -859,7 +865,7 @@ void S9xMixSamplesLowPass(int16_t* buffer, int32_t sample_count, int32_t low_pas
+                SoundData.echo_ptr = 0;
+ 
+             I = (MixBuffer[J] * SoundData.master_volume [J & 1] + E * SoundData.echo_volume [J & 1]) / VOL_DIV16;
+-            CLIP16(I);
++            SOFTCLIP(I);
+ 
+             /* Apply low-pass filter */
+             (*low_pass_sample) = ((*low_pass_sample) * low_pass_factor_a) + (I * low_pass_factor_b);
+@@ -894,7 +900,7 @@ void S9xMixSamplesLowPass(int16_t* buffer, int32_t sample_count, int32_t low_pas
+                SoundData.echo_ptr = 0;
+ 
+             I = (MixBuffer[J] * SoundData.master_volume [J & 1] + E * SoundData.echo_volume [J & 1]) / VOL_DIV16;
+-            CLIP16(I);
++            SOFTCLIP(I);
+ 
+             /* Apply low-pass filter */
+             (*low_pass_sample) = ((*low_pass_sample) * low_pass_factor_a) + (I * low_pass_factor_b);
+@@ -912,7 +918,7 @@ void S9xMixSamplesLowPass(int16_t* buffer, int32_t sample_count, int32_t low_pas
+       {
+          int32_t *low_pass_sample = &MixOutputPrev[J & 0x1];
+          I = (MixBuffer[J] * SoundData.master_volume [J & 1]) / VOL_DIV16;
+-         CLIP16(I);
++         SOFTCLIP(I);
+ 
+          /* Apply low-pass filter */
+          (*low_pass_sample) = ((*low_pass_sample) * low_pass_factor_a) + (I * low_pass_factor_b);
+diff --git a/retro-core/main/main_snes.c b/retro-core/main/main_snes.c
+index a1611de..d712179 100644
+--- a/retro-core/main/main_snes.c
++++ b/retro-core/main/main_snes.c
+@@ -1,3 +1,5 @@
++#include <esp_heap_caps.h>
++#define PSMALLOC(n) heap_caps_malloc((n), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)
+ #include "shared.h"
+ 
+ #include <snes9x.h>
+@@ -19,7 +21,7 @@ typedef struct
+ static const keymap_t KEYMAPS[] = {
+ 	// esp32-emu-turbo has all twelve SNES buttons: map them 1:1 (default).
+ 	// The Odroid-style Type A/B/C presets below stay selectable.
+-	{"Native", {
++	{"PS1 / Full", {
+ 		{SNES_A_MASK, RG_KEY_A, 0},
+ 		{SNES_B_MASK, RG_KEY_B, 0},
+ 		{SNES_X_MASK, RG_KEY_X, 0},
+@@ -33,6 +35,20 @@ static const keymap_t KEYMAPS[] = {
+ 		{SNES_LEFT_MASK, RG_KEY_LEFT, 0},
+ 		{SNES_RIGHT_MASK, RG_KEY_RIGHT, 0},
+ 	}},
++	{"PS1 Swapped", {
++		{SNES_A_MASK, RG_KEY_B, 0},
++		{SNES_B_MASK, RG_KEY_A, 0},
++		{SNES_X_MASK, RG_KEY_Y, 0},
++		{SNES_Y_MASK, RG_KEY_X, 0},
++		{SNES_TL_MASK, RG_KEY_L, 0},
++		{SNES_TR_MASK, RG_KEY_R, 0},
++		{SNES_START_MASK, RG_KEY_START, 0},
++		{SNES_SELECT_MASK, RG_KEY_SELECT, 0},
++		{SNES_UP_MASK, RG_KEY_UP, 0},
++		{SNES_DOWN_MASK, RG_KEY_DOWN, 0},
++		{SNES_LEFT_MASK, RG_KEY_LEFT, 0},
++		{SNES_RIGHT_MASK, RG_KEY_RIGHT, 0},
++	}},
+ 	{"Type A", {
+ 		{SNES_A_MASK, RG_KEY_A, 0},
+ 		{SNES_B_MASK, RG_KEY_B, 0},
+@@ -102,10 +118,28 @@ static const char *SETTING_APU_EMULATION = "apu";
+ static const char *SETTING_TRANSPARENCY = "transp";
+ // --- MAIN
+ 
++#define CUSTOM_ID ((int)KEYMAPS_COUNT)
++#define PROFILES (CUSTOM_ID + 1)
++static const uint32_t PAD_KEYS[] = {0, RG_KEY_A, RG_KEY_B, RG_KEY_X, RG_KEY_Y, RG_KEY_L, RG_KEY_R, RG_KEY_START, RG_KEY_SELECT};
++static const char *PAD_NAMES[] = {"None", "Circle", "Cross", "Triangle", "Square", "L1", "R1", "Start", "Select"};
++static keymap_t custom;
++
+ static void update_keymap(int id)
+ {
+-    keymap_id = id % KEYMAPS_COUNT;
+-    keymap = KEYMAPS[keymap_id];
++    keymap_id = (id >= 0 && id < PROFILES) ? id : 0;
++    keymap = keymap_id == CUSTOM_ID ? custom : KEYMAPS[keymap_id];
++}
++
++static void load_custom(void)
++{
++    custom = KEYMAPS[0];
++    strcpy(custom.name, "Custom");
++    for (int i = 0; i < 8; ++i)
++    {
++        char key[12];
++        sprintf(key, "custom%d", i);
++        custom.keys[i].local_mask = rg_settings_get_number(NS_APP, key, custom.keys[i].local_mask);
++    }
+ }
+ 
+ static bool screenshot_handler(const char *filename, int width, int height)
+@@ -176,47 +210,46 @@ static rg_gui_event_t transparency_cb(rg_gui_option_t *option, rg_gui_event_t ev
+ 
+ static rg_gui_event_t change_keymap_cb(rg_gui_option_t *option, rg_gui_event_t event)
+ {
+-    if (event == RG_DIALOG_PREV || event == RG_DIALOG_NEXT)
++    int row = option->arg;
++    int dir = event == RG_DIALOG_PREV ? -1 : event == RG_DIALOG_NEXT ? 1 : 0;
++
++    if (dir && row == -1)
+     {
+-        if (event == RG_DIALOG_PREV && --keymap_id < 0)
+-            keymap_id = KEYMAPS_COUNT - 1;
+-        if (event == RG_DIALOG_NEXT && ++keymap_id > KEYMAPS_COUNT - 1)
+-            keymap_id = 0;
+-        update_keymap(keymap_id);
++        update_keymap((keymap_id + dir + PROFILES) % PROFILES);
+         rg_settings_set_number(NS_APP, SETTING_KEYMAP, keymap_id);
+         return RG_DIALOG_REDRAW;
+     }
+-
+-    if (event == RG_DIALOG_ENTER)
+-    {
+-        return RG_DIALOG_CANCEL;
+-    }
+-
+-    if (option->arg == -1)
+-    {
+-        strcat(strcat(strcpy(option->value, "< "), keymap.name), " >");
+-    }
+-    else if (option->arg >= 0)
++    if (dir && row >= 0)
+     {
+-        int local_button = keymap.keys[option->arg].local_mask;
+-        int mod_button = keymap.keys[option->arg].mod_mask;
+-        int snes9x_button = log2(keymap.keys[option->arg].snes9x_mask); // convert bitmask to bit number
+-
+-        if (snes9x_button < 4 || (local_button & (RG_KEY_UP|RG_KEY_DOWN|RG_KEY_LEFT|RG_KEY_RIGHT)))
++        int count = RG_COUNT(PAD_KEYS), cur = 0;
++        for (int i = 0; i < count; ++i)
++            if (PAD_KEYS[i] == keymap.keys[row].local_mask)
++                cur = i;
++        custom = keymap; // editing a preset forks it into Custom
++        strcpy(custom.name, "Custom");
++        custom.keys[row].local_mask = PAD_KEYS[(cur + dir + count) % count];
++        custom.keys[row].mod_mask = 0;
++        for (int i = 0; i < 8; ++i)
+         {
+-            option->flags = RG_DIALOG_FLAG_HIDDEN;
+-            return RG_DIALOG_VOID;
++            char key[12];
++            sprintf(key, "custom%d", i);
++            rg_settings_set_number(NS_APP, key, custom.keys[i].local_mask);
+         }
+-
+-        if (keymap.keys[option->arg].mod_mask)
+-            sprintf(option->value, "%s + %s", rg_input_get_key_name(mod_button), rg_input_get_key_name(local_button));
+-        else
+-            sprintf(option->value, "%s", rg_input_get_key_name(local_button));
+-
+-        option->label = SNES_BUTTONS[snes9x_button];
+-        option->flags = RG_DIALOG_FLAG_NORMAL;
++        update_keymap(CUSTOM_ID);
++        rg_settings_set_number(NS_APP, SETTING_KEYMAP, keymap_id);
++        return RG_DIALOG_REDRAW;
+     }
+ 
++    if (row == -1)
++        sprintf(option->value, "< %s >", keymap.name);
++    else
++    {
++        const char *name = "?";
++        for (int i = 0; i < RG_COUNT(PAD_KEYS); ++i)
++            if (PAD_KEYS[i] == keymap.keys[row].local_mask)
++                name = PAD_NAMES[i];
++        sprintf(option->value, "%s%s", keymap.keys[row].mod_mask ? "Menu+" : "", name);
++    }
+     return RG_DIALOG_VOID;
+ }
+ 
+@@ -226,27 +259,19 @@ static rg_gui_event_t menu_keymap_cb(rg_gui_option_t *option, rg_gui_event_t eve
+     {
+         const rg_gui_option_t options[] = {
+             {-1, _("Profile"), "-", RG_DIALOG_FLAG_NORMAL, &change_keymap_cb},
+-            {-2, "", NULL, RG_DIALOG_FLAG_MESSAGE, NULL},
+-            {-3, "snes9x  ", "handheld", RG_DIALOG_FLAG_MESSAGE, NULL},
+-            {0, "-", "-", RG_DIALOG_FLAG_HIDDEN, &change_keymap_cb},
+-            {1, "-", "-", RG_DIALOG_FLAG_HIDDEN, &change_keymap_cb},
+-            {2, "-", "-", RG_DIALOG_FLAG_HIDDEN, &change_keymap_cb},
+-            {3, "-", "-", RG_DIALOG_FLAG_HIDDEN, &change_keymap_cb},
+-            {4, "-", "-", RG_DIALOG_FLAG_HIDDEN, &change_keymap_cb},
+-            {5, "-", "-", RG_DIALOG_FLAG_HIDDEN, &change_keymap_cb},
+-            {6, "-", "-", RG_DIALOG_FLAG_HIDDEN, &change_keymap_cb},
+-            {7, "-", "-", RG_DIALOG_FLAG_HIDDEN, &change_keymap_cb},
+-            {8, "-", "-", RG_DIALOG_FLAG_HIDDEN, &change_keymap_cb},
+-            {9, "-", "-", RG_DIALOG_FLAG_HIDDEN, &change_keymap_cb},
+-            {10, "-", "-", RG_DIALOG_FLAG_HIDDEN, &change_keymap_cb},
+-            {11, "-", "-", RG_DIALOG_FLAG_HIDDEN, &change_keymap_cb},
+-            {12, "-", "-", RG_DIALOG_FLAG_HIDDEN, &change_keymap_cb},
+-            {13, "-", "-", RG_DIALOG_FLAG_HIDDEN, &change_keymap_cb},
+-            {14, "-", "-", RG_DIALOG_FLAG_HIDDEN, &change_keymap_cb},
+-            {15, "-", "-", RG_DIALOG_FLAG_HIDDEN, &change_keymap_cb},
++            {-3, "snes9x", "handheld", RG_DIALOG_FLAG_MESSAGE, NULL},
++            {0, "A", "-", RG_DIALOG_FLAG_NORMAL, &change_keymap_cb},
++            {1, "B", "-", RG_DIALOG_FLAG_NORMAL, &change_keymap_cb},
++            {2, "X", "-", RG_DIALOG_FLAG_NORMAL, &change_keymap_cb},
++            {3, "Y", "-", RG_DIALOG_FLAG_NORMAL, &change_keymap_cb},
++            {4, "L", "-", RG_DIALOG_FLAG_NORMAL, &change_keymap_cb},
++            {5, "R", "-", RG_DIALOG_FLAG_NORMAL, &change_keymap_cb},
++            {6, "Start", "-", RG_DIALOG_FLAG_NORMAL, &change_keymap_cb},
++            {7, "Select", "-", RG_DIALOG_FLAG_NORMAL, &change_keymap_cb},
+             RG_DIALOG_END,
+         };
+         rg_gui_dialog(option->label, options, 0);
++        rg_settings_commit();
+         return RG_DIALOG_REDRAW;
+     }
+ 
+@@ -259,13 +284,13 @@ bool S9xInitDisplay(void)
+     GFX.Pitch = SNES_WIDTH * 2;
+     GFX.ZPitch = SNES_WIDTH;
+     GFX.Screen = currentUpdate->data;
+-    GFX.SubScreen = malloc(GFX.Pitch * SNES_HEIGHT_EXTENDED);
++    GFX.SubScreen = PSMALLOC(GFX.Pitch * SNES_HEIGHT_EXTENDED);
+     // The z-buffers see a read-modify-write per drawn pixel (tile.c
+     // WRITE_4PIXELS16*); at 61 KB each they were landing in PSRAM through
+     // CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=32768. Ask for internal SRAM;
+     // rg_alloc falls back to PSRAM (with a log warning) if it does not fit.
+     GFX.ZBuffer = rg_alloc(GFX.ZPitch * SNES_HEIGHT_EXTENDED, MEM_FAST);
+-    GFX.SubZBuffer = malloc(GFX.ZPitch * SNES_HEIGHT_EXTENDED); // 2nd one does not fit next to the cache upgrade (117 KB free, 56 KB largest block)
++    GFX.SubZBuffer = PSMALLOC(GFX.ZPitch * SNES_HEIGHT_EXTENDED); // 2nd one does not fit next to the cache upgrade (117 KB free, 56 KB largest block)
+     return GFX.Screen && GFX.SubScreen && GFX.ZBuffer && GFX.SubZBuffer;
+ }
+ 
+@@ -323,8 +348,9 @@ static void S9xAudioCallback(void)
+ }
+ #endif
+ 
+-static void options_handler(rg_gui_option_t *dest)
++void snes_options_handler(rg_gui_option_t *dest)
+ {
++    *dest++ = (rg_gui_option_t){0, _("Frame skip"), "-", RG_DIALOG_FLAG_NORMAL, &rg_gui_frameskip_cb};
+     *dest++ = (rg_gui_option_t){0, _("Audio enable"), "-", RG_DIALOG_FLAG_NORMAL, &apu_toggle_cb};
+     *dest++ = (rg_gui_option_t){0, _("Audio filter"), "-", RG_DIALOG_FLAG_NORMAL, &lowpass_filter_cb};
+     *dest++ = (rg_gui_option_t){0, _("Transparency"), "-", RG_DIALOG_FLAG_NORMAL, &transparency_cb};
+@@ -332,6 +358,15 @@ static void options_handler(rg_gui_option_t *dest)
+     *dest++ = (rg_gui_option_t)RG_DIALOG_END;
+ }
+ 
++void snes_settings_load(void)
++{
++    apu_enabled = rg_settings_get_number(NS_APP, SETTING_APU_EMULATION, 1);
++    transparency = rg_settings_get_number(NS_APP, SETTING_TRANSPARENCY, 1);
++    rg_frameskip_user = rg_settings_get_number(NS_APP, "frameskip", -1);
++    load_custom();
++    update_keymap(rg_settings_get_number(NS_APP, SETTING_KEYMAP, 0));
++}
++
+ void snes_main(void)
+ {
+     const rg_handlers_t handlers = {
+@@ -340,12 +375,11 @@ void snes_main(void)
+         .reset = &reset_handler,
+         .screenshot = &screenshot_handler,
+         .event = &event_handler,
+-        .options = &options_handler,
++        .options = &snes_options_handler,
+     };
+     app = rg_system_reinit(AUDIO_SAMPLE_RATE, &handlers, NULL);
+ 
+-    apu_enabled = rg_settings_get_number(NS_APP, SETTING_APU_EMULATION, 1);
+-    transparency = rg_settings_get_number(NS_APP, SETTING_TRANSPARENCY, 1);
++    snes_settings_load();
+ 
+     updates[0] = rg_surface_create(SNES_WIDTH, SNES_HEIGHT_EXTENDED, RG_PIXEL_565_LE, 0);
+     updates[0]->height = SNES_HEIGHT;
+@@ -353,8 +387,6 @@ void snes_main(void)
+ 
+     audioBuffer = (rg_audio_sample_t *)malloc(AUDIO_BUFFER_LENGTH * 4);
+ 
+-    update_keymap(rg_settings_get_number(NS_APP, SETTING_KEYMAP, 0));
+-
+     Settings.CyclesPercentage = 100;
+     Settings.H_Max = SNES_CYCLES_PER_SCANLINE;
+     Settings.FrameTimePAL = 20000;
+@@ -367,6 +399,9 @@ void snes_main(void)
+     Settings.InterpolatedSound = true;
+     Settings.NoTransparency = !transparency;
+ 
++    printf("SNES start: int=%u psram=%u rom=%u\n", (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
++           (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM), (unsigned)rg_storage_stat(app->romPath).size);
++
+     if (!S9xInitDisplay())
+         RG_PANIC("Display init failed!");
+ 
+@@ -468,6 +503,8 @@ void snes_main(void)
+             rg_gui_options_menu();
+         }
+ 
++        rg_gui_check_exit();
++
+         menuPressed = joystick & RG_KEY_MENU;
+ 
+         if (menuPressed && joystick & ~RG_KEY_MENU)
+@@ -590,7 +627,11 @@ void snes_main(void)
+         }
+ #endif
+ 
+-        if (skipFrames == 0)
++        if (skipFrames > 0 && rg_frameskip_user >= 0)
++            skipFrames = RG_MAX(0, RG_MIN(skipFrames, rg_frameskip_user) - 1);
++        else if (skipFrames == 0 && rg_frameskip_user >= 0)
++            skipFrames = rg_frameskip_user;
++        else if (skipFrames == 0)
+         {
+             int elapsed = rg_system_timer() - startTime;
+             if (app->frameskip > 0)
+diff --git a/snes9x_app/CMakeLists.txt b/snes9x_app/CMakeLists.txt
+new file mode 100644
+index 0000000..72344a1
+--- /dev/null
++++ b/snes9x_app/CMakeLists.txt
+@@ -0,0 +1,6 @@
++cmake_minimum_required(VERSION 3.5)
++set(COMPONENTS "main retro-go snes9x")
++set(RG_ENABLE_NETWORKING 0)
++include(../base.cmake)
++list(APPEND EXTRA_COMPONENT_DIRS "${CMAKE_CURRENT_LIST_DIR}/../retro-core/components/snes9x")
++project(snes9x_app)
+diff --git a/snes9x_app/main/CMakeLists.txt b/snes9x_app/main/CMakeLists.txt
+new file mode 100644
+index 0000000..e18ee2e
+--- /dev/null
++++ b/snes9x_app/main/CMakeLists.txt
+@@ -0,0 +1,4 @@
++idf_component_register(SRCS "app_main.c" "../../retro-core/main/main_snes.c"
++                       INCLUDE_DIRS "." "../../retro-core/main"
++                       PRIV_REQUIRES retro-go snes9x)
++rg_setup_compile_options(-O2 -Wno-error=format)
+diff --git a/snes9x_app/main/app_main.c b/snes9x_app/main/app_main.c
+new file mode 100644
+index 0000000..a7d7bf5
+--- /dev/null
++++ b/snes9x_app/main/app_main.c
+@@ -0,0 +1,106 @@
++/* Standalone entry: replaces retro-core's multi-emulator app_main(). */
++#include "shared.h"
++#include <stdlib.h>
++#include <driver/gpio.h>
++#include <esp_attr.h>
++#include <esp_cpu.h>
++#include <esp_rom_sys.h>
++#include <soc/gpio_reg.h>
++#include <soc/soc.h>
++
++/* One all-zero WS2812 frame on GPIO38 (GPIO48 is the LCD clock: never touched) */
++static void IRAM_ATTR rgb_led_off(void)
++{
++    static portMUX_TYPE lock = portMUX_INITIALIZER_UNLOCKED;
++    const uint32_t mask = 1u << (38 - 32);
++    gpio_reset_pin(GPIO_NUM_38);
++    gpio_set_level(GPIO_NUM_38, 0);
++    gpio_set_direction(GPIO_NUM_38, GPIO_MODE_OUTPUT);
++    esp_rom_delay_us(300);
++    const uint32_t mhz = esp_rom_get_cpu_ticks_per_us();
++    const uint32_t high = mhz * 3 / 10, period = mhz * 5 / 4;
++    portENTER_CRITICAL(&lock);
++    for (int i = 0; i < 24; i++) {
++        uint32_t start = esp_cpu_get_cycle_count();
++        REG_WRITE(GPIO_OUT1_W1TS_REG, mask);
++        while (esp_cpu_get_cycle_count() - start < high) {}
++        REG_WRITE(GPIO_OUT1_W1TC_REG, mask);
++        while (esp_cpu_get_cycle_count() - start < period) {}
++    }
++    portEXIT_CRITICAL(&lock);
++    esp_rom_delay_us(300);
++}
++
++void snes_settings_load(void);
++void snes_options_handler(rg_gui_option_t *dest);
++
++static bool is_snes_rom(const char *path)
++{
++    return rg_extension_match(path, "sfc smc fig swc zip");
++}
++
++/* Cross in the ROM browser: settings home */
++static void home_menu(void)
++{
++    const rg_gui_option_t items[] = {
++        {1, "Options",          NULL, RG_DIALOG_FLAG_NORMAL, NULL},
++        {2, "Emulator options", NULL, RG_DIALOG_FLAG_NORMAL, NULL},
++        {3, "System monitor",   NULL, RG_DIALOG_FLAG_NORMAL, NULL},
++        {4, "About",            NULL, RG_DIALOG_FLAG_NORMAL, NULL},
++        {5, "Back to games",    NULL, RG_DIALOG_FLAG_NORMAL, NULL},
++        RG_DIALOG_END,
++    };
++    int sel = 0;
++    for (;;)
++    {
++        rg_display_clear(C_BLACK);
++        int r = rg_gui_dialog("Snes9x", items, sel);
++        if (r == 1)
++            rg_gui_options_menu();
++        else if (r == 2)
++        {
++            rg_gui_option_t opts[16] = {RG_DIALOG_END};
++            snes_options_handler(opts);
++            rg_display_clear(C_BLACK);
++            rg_gui_dialog("Emulator options", opts, 0);
++            rg_settings_commit();
++        }
++        else if (r == 3)
++            rg_gui_sysmon_menu();
++        else if (r == 4)
++            rg_gui_about_menu();
++        else
++            break;
++        sel = r - 1;
++    }
++    rg_display_clear(C_BLACK);
++}
++
++void app_main(void)
++{
++    rgb_led_off();
++    const rg_handlers_t handlers = {.options = &snes_options_handler};
++    rg_app_t *app = rg_system_init(AUDIO_SAMPLE_RATE, &handlers, NULL);
++    app->configNs = "snes";
++    snes_settings_load();
++
++    /* A boot menu (or a previous run) may already have chosen a ROM. */
++    if (!app->romPath || !app->romPath[0] || !is_snes_rom(app->romPath) ||
++        !rg_storage_stat(app->romPath).is_file)
++    {
++        rg_gui_picker_home = &home_menu;
++        rg_display_clear(C_BLACK);
++        char *path = NULL;
++        while (!path || !path[0])
++            path = rg_gui_file_picker("SNES games", RG_BASE_PATH_ROMS "/snes", is_snes_rom, true, false);
++        rg_gui_picker_home = NULL;
++        app->bootArgs = path;
++        app->romPath = path;
++        app->bootFlags = 0;
++        app->saveSlot = 0;
++        rg_display_clear(C_BLACK);
++    }
++
++    snes_main();
++    RG_PANIC("Never reached");
++}
+diff --git a/snes9x_app/partitions.csv b/snes9x_app/partitions.csv
+new file mode 100644
+index 0000000..efac863
+--- /dev/null
++++ b/snes9x_app/partitions.csv
+@@ -0,0 +1,5 @@
++# Used only for the build-time size check; never flashed.
++nvs,      data, nvs,     0x9000,   0x4000,
++otadata,  data, ota,     0xd000,   0x2000,
++phy_init, data, phy,     0xf000,   0x1000,
++snes9x,   app,  ota_0,   0xAB0000, 0x200000,
+diff --git a/snes9x_app/sdkconfig.defaults b/snes9x_app/sdkconfig.defaults
+new file mode 100644
+index 0000000..31ec47e
+--- /dev/null
++++ b/snes9x_app/sdkconfig.defaults
+@@ -0,0 +1,180 @@
++#
++# ESP32 Emu Turbo — sdkconfig for Retro-Go
++# Based on esp32-s3-devkit target, adapted for N16R8 hardware
++#
++# Symbol names here are ESP-IDF 5.x. The devkit target this was copied from
++# predates IDF 5.0 and still carries IDF4 names (CONFIG_ESP32S3_DEFAULT_CPU_FREQ_*,
++# CONFIG_ESP32S3_SPIRAM_SUPPORT); rg_tool.py passes this file as
++# SDKCONFIG_DEFAULTS, where an unknown symbol is silently DROPPED — the
++# Kconfig default wins with no warning. Verify additions against the IDF 5.x
++# Kconfig, not against upstream targets. See R31-HIGH-3 / R31-MED-1.
++#
++
++#
++# Serial flasher config
++#
++CONFIG_ESPTOOLPY_BAUD_115200B=n
++CONFIG_ESPTOOLPY_BAUD_230400B=n
++CONFIG_ESPTOOLPY_BAUD_921600B=y
++CONFIG_ESPTOOLPY_BAUD_2MB=n
++CONFIG_ESPTOOLPY_BAUD=921600
++CONFIG_ESPTOOLPY_COMPRESSED=y
++CONFIG_ESPTOOLPY_FLASHMODE_QIO=y
++CONFIG_ESPTOOLPY_FLASHFREQ_80M=y
++CONFIG_ESPTOOLPY_FLASHFREQ="80m"
++CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
++CONFIG_ESPTOOLPY_FLASHSIZE="16MB"
++
++#
++# Compiler options
++#
++CONFIG_COMPILER_OPTIMIZATION_DEFAULT=n
++CONFIG_COMPILER_OPTIMIZATION_SIZE=y
++CONFIG_COMPILER_OPTIMIZATION_ASSERTIONS_ENABLE=n
++CONFIG_COMPILER_OPTIMIZATION_ASSERTIONS_SILENT=y
++CONFIG_COMPILER_OPTIMIZATION_ASSERTIONS_DISABLE=n
++CONFIG_COMPILER_CXX_EXCEPTIONS=n
++CONFIG_COMPILER_STACK_CHECK_MODE_NONE=y
++CONFIG_COMPILER_STACK_CHECK=n
++
++#
++# SPI configuration
++#
++CONFIG_SPI_MASTER_IN_IRAM=y
++CONFIG_SPI_MASTER_ISR_IN_IRAM=y
++
++#
++# ESP32-S3 specific
++#
++# CPU — 240 MHz. IDF5 names; the IDF4 CONFIG_ESP32S3_DEFAULT_CPU_FREQ_*
++# they replace were dropped silently and left the build at 160 MHz.
++CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
++CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ=240
++CONFIG_ESP_SYSTEM_PANIC_PRINT_REBOOT=y
++CONFIG_ESP_DEBUG_OCDAWARE=n
++CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192
++CONFIG_ESP_INT_WDT=y
++CONFIG_ESP_TASK_WDT=n
++CONFIG_NEWLIB_NANO_FORMAT=y
++
++#
++# Console — USB Serial/JTAG, never UART0
++#
++# UART0's default pins GPIO43/44 are SD_MISO/SD_MOSI on this board, so the
++# IDF default console would drive the SD data lines. No UART TX/RX GPIOs
++# are routed on the PCB; the USB-C port is the only console path.
++#
++
++#
++# SPI RAM config — 8MB Octal PSRAM
++#
++# (IDF4's CONFIG_ESP32S3_SPIRAM_SUPPORT removed — CONFIG_SPIRAM is its IDF5
++# replacement and was already doing the work.)
++CONFIG_SPIRAM=y
++CONFIG_SPIRAM_BOOT_INIT=y
++CONFIG_SPIRAM_IGNORE_NOTFOUND=y
++CONFIG_SPIRAM_USE_MALLOC=y
++CONFIG_SPIRAM_TYPE_AUTO=y
++CONFIG_SPIRAM_SIZE=-1
++CONFIG_SPIRAM_SPEED_80M=y
++CONFIG_SPIRAM_MEMTEST=y
++CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=32768
++CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL=32768
++CONFIG_SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY=y
++CONFIG_SPIRAM_MODE_OCT=y
++CONFIG_SPIRAM_CLK_IO=30
++CONFIG_SPIRAM_CS_IO=26
++
++#
++# FAT Filesystem support
++#
++CONFIG_FATFS_CODEPAGE_437=y
++CONFIG_FATFS_CODEPAGE=437
++CONFIG_FATFS_LFN_HEAP=y
++CONFIG_FATFS_MAX_LFN=255
++CONFIG_FATFS_API_ENCODING_UTF_8=y
++CONFIG_FATFS_USE_FASTSEEK=y
++
++#
++# FreeRTOS
++#
++CONFIG_FREERTOS_HZ=1000
++CONFIG_FREERTOS_CHECK_STACKOVERFLOW_PTRVAL=y
++CONFIG_FREERTOS_ASSERT_FAIL_ABORT=y
++CONFIG_FREERTOS_IDLE_TASK_STACKSIZE=1024
++CONFIG_FREERTOS_CHECK_MUTEX_GIVEN_BY_OWNER=n
++# Per-core CPU load in the System monitor (idle-task run time, esp_timer clock)
++CONFIG_FREERTOS_GENERATE_RUN_TIME_STATS=y
++CONFIG_FREERTOS_RUN_TIME_COUNTER_CLK_ESP_TIMER=y
++
++#
++# Log output
++#
++CONFIG_LOG_DEFAULT_LEVEL_WARN=y
++CONFIG_LOG_DEFAULT_LEVEL=2
++CONFIG_LOG_COLORS=y
++
++#
++# Misc
++#
++CONFIG_APP_BUILD_BOOTLOADER=n
++
++#
++# HTTP Server
++#
++CONFIG_HTTPD_MAX_REQ_HDR_LEN=1024
++CONFIG_HTTPD_MAX_URI_LEN=1024
++
++#
++# TLS
++#
++CONFIG_ESP_TLS_INSECURE=y
++CONFIG_ESP_TLS_SKIP_SERVER_CERT_VERIFY=y
++
++#
++# SPI Flash driver
++#
++CONFIG_SPI_FLASH_ENABLE_ENCRYPTED_READ_WRITE=n
++
++#
++# Wi-Fi
++#
++CONFIG_ESP_WIFI_NVS_ENABLED=n
++
++#
++# Ethernet
++#
++CONFIG_ETH_USE_ESP32_EMAC=n
++CONFIG_ETH_USE_SPI_ETHERNET=n
++CONFIG_ETH_USE_OPENETH=n
++
++#
++# Silence deprecations
++#
++CONFIG_ADC_SUPPRESS_DEPRECATE_WARN=y
++CONFIG_I2S_SUPPRESS_DEPRECATE_WARN=y
++
++#
++# Partition table
++#
++
++#
++# Cache (esp32-emu-turbo Phase 4 step 4.1, 2026-09-13). Every snes9x buffer
++# above 32 KB lives in PSRAM (screen, sub-screen, both z-buffers, 512 KB tile
++# cache, VRAM, WRAM) and the core runs from flash with zero IRAM_ATTR: the
++# IDF defaults of 16 KB I-cache / 32 KB D-cache with 32 B lines are undersized
++# for it. Costs 48 KB of internal SRAM (164 KB free under SNES before this).
++# The bootloader applies these, so a change here needs a full reflash
++# (rg_tool.py install), not just the app partition.
++#
++CONFIG_ESP32S3_INSTRUCTION_CACHE_16KB=n
++CONFIG_ESP32S3_INSTRUCTION_CACHE_32KB=y
++CONFIG_ESP32S3_DATA_CACHE_32KB=n
++CONFIG_ESP32S3_DATA_CACHE_64KB=y
++CONFIG_ESP32S3_DATA_CACHE_LINE_32B=n
++CONFIG_ESP32S3_DATA_CACHE_LINE_64B=y
++CONFIG_ESP_CONSOLE_UART_DEFAULT=y
++CONFIG_ESP_CONSOLE_SECONDARY_NONE=y
++CONFIG_ESPTOOLPY_FLASHSIZE_DETECT=n
++CONFIG_PARTITION_TABLE_CUSTOM=y
++CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
