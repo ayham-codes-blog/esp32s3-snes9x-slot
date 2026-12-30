@@ -18,40 +18,13 @@ if not n:
 with open(p, "w") as f:
     f.write("#include <inttypes.h>\n" + s)
 PY
-# Fit/Full/Zoom: give the display task its own copy of each frame, so the emulator
-# cannot redraw rows while they are still being sent. Off keeps its old path.
-python3 - <<'PY'
-import re, sys
-p = ".work/retro-go/components/retro-go/rg_display.c"
-with open(p) as f:
-    s = f.read()
-
-s, n = re.subn(
-    r"const\s+bool\s+copy_frame\s*=\s*[^;]*rg_display_uses_frame_copy\(\)[^;]*;",
-    "const bool copy_frame = (rg_display_uses_frame_copy() || config.scaling != RG_DISPLAY_SCALING_OFF) &&\n"
-    "                            !(flags & RG_DISPLAY_SUBMIT_BORROW);",
-    s,
-    flags=re.S,
-)
-if n != 1:
-    lines = [l for l in s.splitlines() if "copy_frame" in l]
-    sys.exit("::error::%s: expected 1 copy_frame assignment, found %d. Lines: %s" % (p, n, " | ".join(lines)))
-
-s, n = re.subn(
-    r"if\s*\(\s*rg_display_uses_frame_copy\(\)\s*\)\s*\{\s*frame_copy_lock\s*=\s*rg_mutex_create\(\);",
-    "if (true)\n    {\n        frame_copy_lock = rg_mutex_create();",
-    s,
-    flags=re.S,
-)
-if n != 1:
-    lines = [l for l in s.splitlines() if "frame_copy_lock" in l]
-    sys.exit("::error::%s: expected 1 frame_copy_lock init, found %d. Lines: %s" % (p, n, " | ".join(lines)))
-
-with open(p, "w") as f:
-    f.write(s)
-PY
-echo "RG_DISPLAY_ASYNC_FRAMES definitions:"
-grep -rn "define RG_DISPLAY_ASYNC_FRAMES" .work/retro-go/components/retro-go || echo "  none found"
+# Diagnostic only (changes nothing): print the display code that is really being built
+echo "::group::rg_display.c after prepare.sh"
+cat -n .work/retro-go/components/retro-go/rg_display.c
+echo "::endgroup::"
+echo "::group::frame submit and sync calls in main_snes.c"
+grep -n -C6 -E "rg_display_(submit|sync)|currentUpdate|GFX\.Screen" .work/retro-go/retro-core/main/main_snes.c || echo "no matches"
+echo "::endgroup::"
 
 # In-game menu: one "Exit" entry that calls rg_system_exit() (replaces "Quit")
 python3 - <<'PY'
@@ -61,6 +34,8 @@ with open(p) as f:
     s = f.read()
 
 def fail(what):
+    at = s.find("void rg_gui_game_menu(")
+    print("\n".join(s[max(at, 0):].split("\n")[:120]))
     sys.exit("::error::%s: %s" % (p, what))
 
 m = list(re.finditer(r"^void rg_gui_game_menu\(void\)\n\{\n.*?^\}\n", s, re.M | re.S))
