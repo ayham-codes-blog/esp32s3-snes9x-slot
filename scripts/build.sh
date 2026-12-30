@@ -5,6 +5,19 @@ cd "$(dirname "$0")/.."
 SCK="${1:-13}"
 bash scripts/check_sck.sh "$SCK"
 bash scripts/prepare.sh
+
+# int32_t is "long" on Xtensa: fix the fps format in the generated source
+python3 - <<'PY'
+import re, sys
+p = ".work/retro-go/retro-core/main/main_snes.c"
+with open(p) as f:
+    s = f.read()
+s, n = re.subn(r"fps=%d\b", 'fps=%" PRId32 "', s)
+if not n:
+    sys.exit("::error::fps=%d not found in " + p)
+with open(p, "w") as f:
+    f.write("#include <inttypes.h>\n" + s)
+PY
 rm -rf build sdkconfig dist
 echo "CONFIG_SD_SCK_PIN=$SCK" > .work/sdkconfig.sck
 idf.py -D SDKCONFIG_DEFAULTS="sdkconfig.defaults;.work/sdkconfig.sck" app
