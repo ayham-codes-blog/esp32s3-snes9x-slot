@@ -64,25 +64,106 @@ with open(p, "w") as f:
     f.write(s.replace(old, new))
 PY
 
-# The wrapper patch already adds the "Exit" entry (8000). Route it to case 7000,
-# which calls rg_system_exit()
+# ROM browser Exit, 0.05x speed steps and the FPS/MEM overlay. The in-game "Exit"
+# entry keeps the wrapper patch's own handler (back to the ROM browser).
 python3 - <<'PY'
 import re, sys
-p = ".work/retro-go/components/retro-go/rg_gui.c"
-with open(p) as f:
-    s = f.read()
+base = ".work/retro-go/components/retro-go/"
+files = {}
 
-s, n = re.subn(r'^([ \t]*)if \(sel == 8000\)[^\n]*\n[ \t]*rg_system_switch_app\("snes9x"[^\n]*\n',
-               lambda g: g[1] + "if (sel == 8000)\n" + g[1] + "    sel = 7000;\n", s, flags=re.M)
-entries = len(re.findall(r'\{8000, _\("Exit"\)', s))
-exits = len(re.findall(r"case 7000:\s*rg_system_exit\(\);", s))
-if (n, entries, exits) != (1, 1, 1):
-    at = s.find("void rg_gui_game_menu(")
-    print("\n".join(s[max(at, 0):].split("\n")[:120]))
-    sys.exit("::error::%s: handler=%d entry=%d case7000=%d, expected 1 each" % (p, n, entries, exits))
-with open(p, "w") as f:
-    f.write(s)
+def load(name):
+    if name not in files:
+        with open(base + name) as f:
+            files[name] = f.read()
+    return files[name]
+
+def patch(name, pattern, repl, context):
+    s = load(name)
+    found = list(re.finditer(pattern, s, re.M | re.S))
+    if len(found) != 1:
+        lines = s.split("\n")
+        at = next((i for i, l in enumerate(lines) if context in l), 0)
+        for i in range(max(at - 5, 0), min(at + 80, len(lines))):
+            print("%5d  %s" % (i + 1, lines[i]))
+        sys.exit("::error::%s: expected 1 match, found %d: %s" % (name, len(found), pattern))
+    m = found[0]
+    files[name] = s[:m.start()] + repl(m) + s[m.end():]
+
+# In-game Exit must still be the wrapper's handler
+patch("rg_gui.c", r'rg_system_switch_app\("snes9x", "snes", "", 0\);', lambda m: m[0], "sel == 8000")
+
+# ROM browser: "Exit" as the last entry, only for the SNES ROM folder
+patch("rg_gui.c", r'^[ \t]*f\.options\[f\.count\] = \(rg_gui_option_t\)RG_DIALOG_END;\n',
+      lambda m: """        if (strcmp(path, RG_BASE_PATH_ROMS "/snes") == 0)
+        {
+            rg_gui_option_t *more = realloc(f.options, (f.count + 2) * sizeof(rg_gui_option_t));
+            if (more)
+            {
+                f.options = more;
+                f.options[f.count++] = (rg_gui_option_t){1, _("Exit"), NULL, RG_DIALOG_FLAG_NORMAL, NULL};
+            }
+        }
+""" + m[0], "char *rg_gui_file_picker(")
+patch("rg_gui.c", r'^[ \t]*intptr_t ret = rg_gui_dialog\(title, f\.options, sel\);\n[ \t]*wide_dialog = false;\n',
+      lambda m: m[0] + """        if (ret == 1) // the "Exit" entry
+            rg_system_exit();
+""", "char *rg_gui_file_picker(")
+
+# Speed: 5% steps from 0.10x to 2.50x, showing the value actually applied
+patch("rg_gui.c", r'^static rg_gui_event_t speedup_update_cb\(.*?^\}\n',
+      lambda m: """static rg_gui_event_t speedup_update_cb(rg_gui_option_t *option, rg_gui_event_t event)
+{
+    int pct = (int)(rg_system_get_app_speed() * 20.f + 0.5f) * 5;
+    if (event == RG_DIALOG_PREV || event == RG_DIALOG_NEXT)
+    {
+        pct += (event == RG_DIALOG_NEXT) ? 5 : -5;
+        pct = RG_MIN(250, RG_MAX(10, pct));
+        rg_system_set_app_speed(pct / 100.f);
+        pct = (int)(rg_system_get_app_speed() * 100.f + 0.5f);
+    }
+    sprintf(option->value, "%d.%02dx", pct / 100, pct % 100);
+    return RG_DIALOG_VOID;
+}
+""", "speedup_update_cb")
+
+# Overlay: two lines, no box, 1 px drop shadow, orange labels and blue values
+patch("rg_display.c", r'^#define HUD_LINES 5\n#define HUD_COLS 7\n',
+      lambda m: "#define HUD_LINES 2\n#define HUD_COLS 10\n", "#define HUD_Y")
+patch("rg_display.c", r'^static void hud_overlay\(.*?^\}\n',
+      lambda m: """static void hud_overlay(uint16_t *lines, int width, int screen_y, int count)
+{
+    const int buf = hud_buf;
+    if (width < HUD_COLS * 8 + 3)
+        return;
+    for (int i = 0; i < count; ++i)
+    {
+        int row = screen_y + i - HUD_Y;
+        if (row < 0 || row >= HUD_ROWS)
+            continue;
+        uint16_t *out = lines + i * width + 2;
+        if (row > 0) // shadow: the glyph row above, shifted 1 px right
+            for (int c = 0; c < HUD_COLS; ++c)
+                for (int x = 0, bits = hud_mask[buf][row - 1][c]; bits; ++x, bits >>= 1)
+                    if (bits & 1)
+                        out[c * 8 + x + 1] = 0x0000;
+        for (int c = 0; c < HUD_COLS; ++c) // colors are in panel byte order
+            for (int x = 0, bits = hud_mask[buf][row][c]; bits; ++x, bits >>= 1)
+                if (bits & 1)
+                    out[c * 8 + x] = c < 3 ? 0x20FD : 0x7F2D;
+    }
+}
+""", "hud_overlay")
+patch("rg_system.c", r'snprintf\(text, sizeof\(text\), "FPS.*?\);\n(?=\s*rg_display_set_hud\(text\);)',
+      lambda m: """snprintf(text, sizeof(text), "FPS %d\\nMEM %d", (int)(statistics.totalFPS + .5f),
+             statistics.freeMemoryInt / 1024);
+""", "draw_debug_hud")
+
+for name, s in files.items():
+    with open(base + name, "w") as f:
+        f.write(s)
 PY
+# For reference: any limit the system applies to the speed
+grep -n -A8 "^void rg_system_set_app_speed" .work/retro-go/components/retro-go/rg_system.c || true
 
 rm -rf build sdkconfig dist
 echo "CONFIG_SD_SCK_PIN=$SCK" > .work/sdkconfig.sck
