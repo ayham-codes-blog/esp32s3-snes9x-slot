@@ -1,4 +1,6 @@
 /* Standalone entry: replaces retro-core's multi-emulator app_main(). */
+#include "freertos/FreeRTOS.h"
+#include "freertos/portmacro.h"
 #include "shared.h"
 #include <stdlib.h>
 #include <driver/gpio.h>
