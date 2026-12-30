@@ -26,37 +26,17 @@ echo "::group::frame submit and sync calls in main_snes.c"
 grep -n -C6 -E "rg_display_(submit|sync)|currentUpdate|GFX\.Screen" .work/retro-go/retro-core/main/main_snes.c || echo "no matches"
 echo "::endgroup::"
 
-# In-game menu: one "Exit" entry that calls rg_system_exit() (replaces "Quit")
+# In-game menu: rename existing Quit (case 7000 -> rg_system_exit()) to Exit
 python3 - <<'PY'
 import re, sys
 p = ".work/retro-go/components/retro-go/rg_gui.c"
 with open(p) as f:
     s = f.read()
-
-def fail(what):
-    at = s.find("void rg_gui_game_menu(")
-    print("\n".join(s[max(at, 0):].split("\n")[:120]))
-    sys.exit("::error::%s: %s" % (p, what))
-
-m = list(re.finditer(r"^void rg_gui_game_menu\(void\)\n\{\n.*?^\}\n", s, re.M | re.S))
-if len(m) != 1:
-    fail("rg_gui_game_menu not found exactly once")
-body = m[0][0]
-if '_("Exit")' in body:
-    fail("game menu already has an Exit entry")
-body = re.sub(r'^[ \t]*\{7000, _\("Quit"\),.*\n', "", body, flags=re.M)
-body, n = re.subn(r"^([ \t]*)RG_DIALOG_END\b",
-                  lambda g: g[1] + '{8000, _("Exit"), NULL, RG_DIALOG_FLAG_NORMAL, NULL},\n' + g[0],
-                  body, count=1, flags=re.M)
+s, n = re.subn(r'(\{7000,\s*_\(")Quit(")', r'\1Exit\2', s)
 if n != 1:
-    fail("RG_DIALOG_END not found")
-body, n = re.subn(r"^([ \t]*)case 1000:",
-                  lambda g: g[1] + "case 8000:\n" + g[1] + "    rg_system_exit();\n" + g[1] + "    break;\n" + g[0],
-                  body, flags=re.M)
-if n != 1:
-    fail("expected one 'case 1000:', found %d" % n)
+    sys.exit("::error::%s: expected 1 {7000, _(\"Quit\"... entry, found %d" % (p, n))
 with open(p, "w") as f:
-    f.write(s[:m[0].start()] + body + s[m[0].end():])
+    f.write(s)
 PY
 
 rm -rf build sdkconfig dist
