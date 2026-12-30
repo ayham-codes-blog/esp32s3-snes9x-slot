@@ -18,6 +18,64 @@ if not n:
 with open(p, "w") as f:
     f.write("#include <inttypes.h>\n" + s)
 PY
+# Fit/Full/Zoom: give the display task its own copy of each frame, so the emulator
+# cannot redraw rows while they are still being sent. Off keeps its old path.
+python3 - <<'PY'
+import sys
+p = ".work/retro-go/components/retro-go/rg_display.c"
+with open(p) as f:
+    s = f.read()
+
+def sub(old, new):
+    global s
+    n = s.count(old)
+    if n != 1:
+        sys.exit("::error::%s: expected 1 match, found %d: %s" % (p, n, old))
+    s = s.replace(old, new)
+
+sub("const bool copy_frame = rg_display_uses_frame_copy() && !(flags & RG_DISPLAY_SUBMIT_BORROW);",
+    "const bool copy_frame = (rg_display_uses_frame_copy() || config.scaling != RG_DISPLAY_SCALING_OFF) &&\n"
+    "                            !(flags & RG_DISPLAY_SUBMIT_BORROW);")
+# The copy path needs its lock even when async frames are disabled
+sub("if (rg_display_uses_frame_copy())\n    {\n        frame_copy_lock = rg_mutex_create();",
+    "if (true)\n    {\n        frame_copy_lock = rg_mutex_create();")
+with open(p, "w") as f:
+    f.write(s)
+PY
+echo "RG_DISPLAY_ASYNC_FRAMES definitions:"
+grep -rn "define RG_DISPLAY_ASYNC_FRAMES" .work/retro-go/components/retro-go || echo "  none found"
+
+# In-game menu: one "Exit" entry that calls rg_system_exit() (replaces "Quit")
+python3 - <<'PY'
+import re, sys
+p = ".work/retro-go/components/retro-go/rg_gui.c"
+with open(p) as f:
+    s = f.read()
+
+def fail(what):
+    sys.exit("::error::%s: %s" % (p, what))
+
+m = list(re.finditer(r"^void rg_gui_game_menu\(void\)\n\{\n.*?^\}\n", s, re.M | re.S))
+if len(m) != 1:
+    fail("rg_gui_game_menu not found exactly once")
+body = m[0][0]
+if '_("Exit")' in body:
+    fail("game menu already has an Exit entry")
+body = re.sub(r'^[ \t]*\{7000, _\("Quit"\),.*\n', "", body, flags=re.M)
+body, n = re.subn(r"^([ \t]*)RG_DIALOG_END\b",
+                  lambda g: g[1] + '{8000, _("Exit"), NULL, RG_DIALOG_FLAG_NORMAL, NULL},\n' + g[0],
+                  body, count=1, flags=re.M)
+if n != 1:
+    fail("RG_DIALOG_END not found")
+body, n = re.subn(r"^([ \t]*)case 1000:",
+                  lambda g: g[1] + "case 8000:\n" + g[1] + "    rg_system_exit();\n" + g[1] + "    break;\n" + g[0],
+                  body, flags=re.M)
+if n != 1:
+    fail("expected one 'case 1000:', found %d" % n)
+with open(p, "w") as f:
+    f.write(s[:m[0].start()] + body + s[m[0].end():])
+PY
+
 rm -rf build sdkconfig dist
 echo "CONFIG_SD_SCK_PIN=$SCK" > .work/sdkconfig.sck
 idf.py -D SDKCONFIG_DEFAULTS="sdkconfig.defaults;.work/sdkconfig.sck" app
@@ -42,4 +100,3 @@ cp "$BIN" dist/
 cat > dist/FLASH.txt <<'TXT'
 esptool.py --chip esp32s3 erase_region 0xAB0000 0x200000
 esptool.py --chip esp32s3 --flash_mode qio --flash_size 16MB write_flash 0xAB0000 snes9x_app.bin
-TXT
