@@ -64,8 +64,8 @@ with open(p, "w") as f:
     f.write(s.replace(old, new))
 PY
 
-# ROM browser Exit, 0.05x speed steps and the FPS/MEM overlay. The in-game "Exit"
-# entry keeps the wrapper patch's own handler (back to the ROM browser).
+# Options-menu Exit, 0.05x speed steps and the FPS/MEM overlay. The in-game menu's
+# "Exit" keeps the wrapper patch's own handler (back to the ROM browser).
 python3 - <<'PY'
 import re, sys
 base = ".work/retro-go/components/retro-go/"
@@ -92,22 +92,41 @@ def patch(name, pattern, repl, context):
 # In-game Exit must still be the wrapper's handler
 patch("rg_gui.c", r'rg_system_switch_app\("snes9x", "snes", "", 0\);', lambda m: m[0], "sel == 8000")
 
-# ROM browser: "Exit" as the last entry, only for the SNES ROM folder
-patch("rg_gui.c", r'^[ \t]*f\.options\[f\.count\] = \(rg_gui_option_t\)RG_DIALOG_END;\n',
-      lambda m: """        if (strcmp(path, RG_BASE_PATH_ROMS "/snes") == 0)
-        {
-            rg_gui_option_t *more = realloc(f.options, (f.count + 2) * sizeof(rg_gui_option_t));
-            if (more)
-            {
-                f.options = more;
-                f.options[f.count++] = (rg_gui_option_t){1, _("Exit"), NULL, RG_DIALOG_FLAG_NORMAL, NULL};
-            }
-        }
-""" + m[0], "char *rg_gui_file_picker(")
-patch("rg_gui.c", r'^[ \t]*intptr_t ret = rg_gui_dialog\(title, f\.options, sel\);\n[ \t]*wide_dialog = false;\n',
-      lambda m: m[0] + """        if (ret == 1) // the "Exit" entry
+# Options menu (L2 > Options in the ROM browser): "Exit". With no game loaded it goes
+# to the boot menu; in a game it goes back to the ROM browser.
+def options_exit(m):
+    body = m[0]
+
+    def one(pattern, repl):
+        nonlocal body
+        body, n = re.subn(pattern, repl, body, flags=re.M)
+        if n != 1:
+            print(m[0])
+            sys.exit("::error::rg_gui_options_menu: expected 1 match, found %d: %s" % (n, pattern))
+
+    # one more slot for the new entry
+    one(r"(rg_gui_option_t options\[)(\d+)(\] = )", lambda g: g[1] + str(int(g[2]) + 1) + g[3])
+    one(r"^[ \t]*rg_audio_set_mute\(true\);\n",
+        lambda g: """    size_t at = get_dialog_items_count(options);
+    options[at] = (rg_gui_option_t){9000, _("Exit"), NULL, RG_DIALOG_FLAG_NORMAL, NULL};
+    options[at + 1] = (rg_gui_option_t)RG_DIALOG_END;
+
+""" + g[0])
+    one(r'^[ \t]*rg_gui_dialog\(_\("Options"\), options, 0\);\n[ \t]*rg_settings_commit\(\);\n',
+        lambda g: """    intptr_t choice = rg_gui_dialog(_("Options"), options, 0);
+    rg_settings_commit();
+    if (choice == 9000)
+    {
+        const char *rom = rg_system_get_app()->romPath;
+        if (rom && rom[0] && rg_storage_stat(rom).is_file)
+            rg_system_switch_app("snes9x", "snes", "", 0);
+        else
             rg_system_exit();
-""", "char *rg_gui_file_picker(")
+    }
+""")
+    return body
+
+patch("rg_gui.c", r"^void rg_gui_options_menu\(void\)\n\{\n.*?^\}\n", options_exit, "void rg_gui_options_menu(void)")
 
 # Speed: 5% steps from 0.10x to 2.50x, showing the value actually applied
 patch("rg_gui.c", r'^static rg_gui_event_t speedup_update_cb\(.*?^\}\n',
@@ -126,14 +145,14 @@ patch("rg_gui.c", r'^static rg_gui_event_t speedup_update_cb\(.*?^\}\n',
 }
 """, "speedup_update_cb")
 
-# Overlay: two lines, no box, 1 px drop shadow, orange labels and blue values
+# Overlay: two lines, no box, 1 px drop shadow, muted orange labels and steel blue values
 patch("rg_display.c", r'^#define HUD_LINES 5\n#define HUD_COLS 7\n',
       lambda m: "#define HUD_LINES 2\n#define HUD_COLS 10\n", "#define HUD_Y")
 patch("rg_display.c", r'^static void hud_overlay\(.*?^\}\n',
       lambda m: """static void hud_overlay(uint16_t *lines, int width, int screen_y, int count)
 {
     const int buf = hud_buf;
-    if (width < HUD_COLS * 8 + 3)
+    if (width < HUD_COLS * 6 + 3)
         return;
     for (int i = 0; i < count; ++i)
     {
@@ -145,14 +164,59 @@ patch("rg_display.c", r'^static void hud_overlay\(.*?^\}\n',
             for (int c = 0; c < HUD_COLS; ++c)
                 for (int x = 0, bits = hud_mask[buf][row - 1][c]; bits; ++x, bits >>= 1)
                     if (bits & 1)
-                        out[c * 8 + x + 1] = 0x0000;
+                        out[c * 6 + x + 1] = 0x0000;
         for (int c = 0; c < HUD_COLS; ++c) // colors are in panel byte order
             for (int x = 0, bits = hud_mask[buf][row][c]; bits; ++x, bits >>= 1)
                 if (bits & 1)
-                    out[c * 8 + x] = c < 3 ? 0x20FD : 0x7F2D;
+                    out[c * 6 + x] = c < 3 ? 0xC5E3 : 0xB76C;
     }
 }
 """, "hud_overlay")
+# Condensed digits and the few letters used: 120 bytes of glyph data
+patch("rg_display.c", r'^void rg_display_set_hud\(.*?^\}\n',
+      lambda m: """static const char hud_chars[] = "0123456789FPSME";
+static const uint8_t hud_glyphs[][8] = { // 5x8, bit 0 is the left pixel
+    {0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E}, // 0
+    {0x04, 0x06, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E}, // 1
+    {0x0E, 0x11, 0x10, 0x10, 0x08, 0x04, 0x02, 0x1F}, // 2
+    {0x0E, 0x11, 0x10, 0x0C, 0x10, 0x10, 0x11, 0x0E}, // 3
+    {0x08, 0x0C, 0x0A, 0x0A, 0x09, 0x1F, 0x08, 0x08}, // 4
+    {0x1F, 0x01, 0x01, 0x0F, 0x10, 0x10, 0x11, 0x0E}, // 5
+    {0x0E, 0x11, 0x01, 0x0F, 0x11, 0x11, 0x11, 0x0E}, // 6
+    {0x1F, 0x10, 0x08, 0x08, 0x04, 0x04, 0x02, 0x02}, // 7
+    {0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x11, 0x0E}, // 8
+    {0x0E, 0x11, 0x11, 0x11, 0x1E, 0x10, 0x11, 0x0E}, // 9
+    {0x1F, 0x01, 0x01, 0x0F, 0x01, 0x01, 0x01, 0x01}, // F
+    {0x0F, 0x11, 0x11, 0x0F, 0x01, 0x01, 0x01, 0x01}, // P
+    {0x1E, 0x01, 0x01, 0x0E, 0x10, 0x10, 0x10, 0x0F}, // S
+    {0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11, 0x11}, // M
+    {0x1F, 0x01, 0x01, 0x0F, 0x01, 0x01, 0x01, 0x1F}, // E
+};
+
+void rg_display_set_hud(const char *text) // lines separated by '\\n'
+{
+    int buf = !hud_buf, line = 0, col = 0;
+    memset(hud_mask[buf], 0, sizeof(hud_mask[buf]));
+    for (const char *s = text; s && *s && line < HUD_LINES; ++s)
+    {
+        if (*s == '\\n')
+        {
+            line++, col = 0;
+            continue;
+        }
+        if (col >= HUD_COLS)
+            continue;
+        const char *found = strchr(hud_chars, *s);
+        if (found)
+            for (int y = 0; y < 8; ++y)
+                hud_mask[buf][line * 9 + y][col] = hud_glyphs[found - hud_chars][y];
+        col++;
+    }
+    hud_buf = buf;
+    hud_len = text && *text;
+    hud_version++;
+}
+""", "rg_display_set_hud")
 patch("rg_system.c", r'snprintf\(text, sizeof\(text\), "FPS.*?\);\n(?=\s*rg_display_set_hud\(text\);)',
       lambda m: """snprintf(text, sizeof(text), "FPS %d\\nMEM %d", (int)(statistics.totalFPS + .5f),
              statistics.freeMemoryInt / 1024);
