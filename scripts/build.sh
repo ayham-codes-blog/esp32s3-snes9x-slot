@@ -21,24 +21,32 @@ PY
 # Fit/Full/Zoom: give the display task its own copy of each frame, so the emulator
 # cannot redraw rows while they are still being sent. Off keeps its old path.
 python3 - <<'PY'
-import sys
+import re, sys
 p = ".work/retro-go/components/retro-go/rg_display.c"
 with open(p) as f:
     s = f.read()
 
-def sub(old, new):
-    global s
-    n = s.count(old)
-    if n != 1:
-        sys.exit("::error::%s: expected 1 match, found %d: %s" % (p, n, old))
-    s = s.replace(old, new)
-
-sub("const bool copy_frame = rg_display_uses_frame_copy() && !(flags & RG_DISPLAY_SUBMIT_BORROW);",
+s, n = re.subn(
+    r"const\s+bool\s+copy_frame\s*=\s*[^;]*rg_display_uses_frame_copy\(\)[^;]*;",
     "const bool copy_frame = (rg_display_uses_frame_copy() || config.scaling != RG_DISPLAY_SCALING_OFF) &&\n"
-    "                            !(flags & RG_DISPLAY_SUBMIT_BORROW);")
-# The copy path needs its lock even when async frames are disabled
-sub("if (rg_display_uses_frame_copy())\n    {\n        frame_copy_lock = rg_mutex_create();",
-    "if (true)\n    {\n        frame_copy_lock = rg_mutex_create();")
+    "                            !(flags & RG_DISPLAY_SUBMIT_BORROW);",
+    s,
+    flags=re.S,
+)
+if n != 1:
+    lines = [l for l in s.splitlines() if "copy_frame" in l]
+    sys.exit("::error::%s: expected 1 copy_frame assignment, found %d. Lines: %s" % (p, n, " | ".join(lines)))
+
+s, n = re.subn(
+    r"if\s*\(\s*rg_display_uses_frame_copy\(\)\s*\)\s*\{\s*frame_copy_lock\s*=\s*rg_mutex_create\(\);",
+    "if (true)\n    {\n        frame_copy_lock = rg_mutex_create();",
+    s,
+    flags=re.S,
+)
+if n != 1:
+    lines = [l for l in s.splitlines() if "frame_copy_lock" in l]
+    sys.exit("::error::%s: expected 1 frame_copy_lock init, found %d. Lines: %s" % (p, n, " | ".join(lines)))
+
 with open(p, "w") as f:
     f.write(s)
 PY
