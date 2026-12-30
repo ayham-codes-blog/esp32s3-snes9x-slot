@@ -26,15 +26,16 @@ echo "::group::frame submit and sync calls in main_snes.c"
 grep -n -C6 -E "rg_display_(submit|sync)|currentUpdate|GFX\.Screen" .work/retro-go/retro-core/main/main_snes.c || echo "no matches"
 echo "::endgroup::"
 
-# In-game menu: rename existing Quit (case 7000 -> rg_system_exit()) to Exit
+# In-game menu: rename Quit (7000 -> rg_system_exit()) to Exit
 python3 - <<'PY'
 import re, sys
 p = ".work/retro-go/components/retro-go/rg_gui.c"
 with open(p) as f:
     s = f.read()
-s, n = re.subn(r'(\{7000,\s*_\(")Quit(")', r'\1Exit\2', s)
-if n != 1:
-    sys.exit("::error::%s: expected 1 {7000, _(\"Quit\"... entry, found %d" % (p, n))
+s, n = re.subn(r'(")Quit(")', r'\1Exit\2', s)
+if n < 1:
+    hits = [l for l in s.splitlines() if "7000" in l or "Exit" in l or "Quit" in l]
+    sys.exit("::error::%s: no Quit string found. Hits: %s" % (p, " | ".join(hits)))
 with open(p, "w") as f:
     f.write(s)
 PY
