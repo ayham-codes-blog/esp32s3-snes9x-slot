@@ -64,8 +64,8 @@ with open(p, "w") as f:
     f.write(s.replace(old, new))
 PY
 
-# Options-menu Exit, 0.05x speed steps and the FPS/MEM overlay. The in-game menu's
-# "Exit" keeps the wrapper patch's own handler (back to the ROM browser).
+# 0.05x speed steps and the FPS/MEM overlay. The in-game menu's "Exit" keeps the
+# wrapper patch's own handler (back to the ROM browser).
 python3 - <<'PY'
 import re, sys
 base = ".work/retro-go/components/retro-go/"
@@ -91,42 +91,6 @@ def patch(name, pattern, repl, context):
 
 # In-game Exit must still be the wrapper's handler
 patch("rg_gui.c", r'rg_system_switch_app\("snes9x", "snes", "", 0\);', lambda m: m[0], "sel == 8000")
-
-# Options menu (L2 > Options in the ROM browser): "Exit". With no game loaded it goes
-# to the boot menu; in a game it goes back to the ROM browser.
-def options_exit(m):
-    body = m[0]
-
-    def one(pattern, repl):
-        nonlocal body
-        body, n = re.subn(pattern, repl, body, flags=re.M)
-        if n != 1:
-            print(m[0])
-            sys.exit("::error::rg_gui_options_menu: expected 1 match, found %d: %s" % (n, pattern))
-
-    # one more slot for the new entry
-    one(r"(rg_gui_option_t options\[)(\d+)(\] = )", lambda g: g[1] + str(int(g[2]) + 1) + g[3])
-    one(r"^[ \t]*rg_audio_set_mute\(true\);\n",
-        lambda g: """    size_t at = get_dialog_items_count(options);
-    options[at] = (rg_gui_option_t){9000, _("Exit"), NULL, RG_DIALOG_FLAG_NORMAL, NULL};
-    options[at + 1] = (rg_gui_option_t)RG_DIALOG_END;
-
-""" + g[0])
-    one(r'^[ \t]*rg_gui_dialog\(_\("Options"\), options, 0\);\n[ \t]*rg_settings_commit\(\);\n',
-        lambda g: """    intptr_t choice = rg_gui_dialog(_("Options"), options, 0);
-    rg_settings_commit();
-    if (choice == 9000)
-    {
-        const char *rom = rg_system_get_app()->romPath;
-        if (rom && rom[0] && rg_storage_stat(rom).is_file)
-            rg_system_switch_app("snes9x", "snes", "", 0);
-        else
-            rg_system_exit();
-    }
-""")
-    return body
-
-patch("rg_gui.c", r"^void rg_gui_options_menu\(void\)\n\{\n.*?^\}\n", options_exit, "void rg_gui_options_menu(void)")
 
 # Speed: 5% steps from 0.10x to 2.50x, showing the value actually applied
 patch("rg_gui.c", r'^static rg_gui_event_t speedup_update_cb\(.*?^\}\n',
@@ -226,6 +190,49 @@ for name, s in files.items():
     with open(base + name, "w") as f:
         f.write(s)
 PY
+# "Exit" in the menu that L2 opens in the ROM browser, right below "Options"
+python3 - <<'PY'
+import re, sys
+with open("main/CMakeLists.txt") as f:
+    cmake = f.read()
+p = "main/app_main.c"
+if "snes9x_app/main/app_main.c" in cmake:
+    p = ".work/retro-go/snes9x_app/main/app_main.c"
+with open(p) as f:
+    s = f.read()
+
+if "{9000, " in s:
+    print(p + ": Exit entry already present")
+    sys.exit(0)
+
+def sub(pattern, repl):
+    global s
+    out, n = re.subn(pattern, repl, s, flags=re.M)
+    if n != 1:
+        print(s)
+        sys.exit("::error::%s: expected 1 match, found %d: %s" % (p, n, pattern))
+    s = out
+
+sub(r'^([ \t]*)\{1, "Options",[^\n]*\n',
+    lambda g: g[0] + g[1] + '{9000, "Exit",             NULL, RG_DIALOG_FLAG_NORMAL, NULL},\n')
+sub(r'^([ \t]*)int r = rg_gui_dialog\("Snes9x", items, sel\);\n',
+    lambda g: g[0] + "\n".join(g[1] + line for line in [
+        "if (r == 9000)",
+        "{",
+        "    const char *rom = rg_system_get_app()->romPath;",
+        "    if (rom && rom[0] && rg_storage_stat(rom).is_file)",
+        '        rg_system_switch_app("snes9x", "snes", "", 0);',
+        "    else",
+        "        rg_system_exit();",
+        "}",
+    ]) + "\n")
+# the cursor is a list position: entries after "Options" moved down by one
+sub(r"\bsel = r - 1;", lambda g: "sel = r == 1 ? 0 : r;")
+with open(p, "w") as f:
+    f.write(s)
+print("Exit added to " + p)
+PY
+
 # For reference: any limit the system applies to the speed
 grep -n -A8 "^void rg_system_set_app_speed" .work/retro-go/components/retro-go/rg_system.c || true
 
